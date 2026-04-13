@@ -1,17 +1,17 @@
 import asyncio
 import base64
 import datetime
-import itertools
 import json
 import os
 import time
 import uuid
 from collections import defaultdict
+from itertools import chain, groupby
 from json import JSONDecodeError
-from typing import Callable, List
+from operator import attrgetter
+from typing import Callable, List, Mapping
 
 import aiohttp
-import pydantic
 import sentry_sdk
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
@@ -89,6 +89,7 @@ from apps.answers.errors import (
     WrongRespondentForAnswerGroup,
 )
 from apps.answers.filters import AppletSubmitDateFilter, ReviewAppletItemFilter, SummaryActivityFilter
+from apps.answers.flow_submission_progress import FlowSubmissionProgress
 from apps.answers.tasks import create_report
 from apps.applets.crud import AppletsCRUD
 from apps.applets.domain.applet_history import Version
@@ -100,6 +101,7 @@ from apps.integrations.oneup_health.service.ehr_storage import EHRStorage
 from apps.integrations.oneup_health.service.task import task_ingest_user_data
 from apps.mailing.domain import MessageSchema
 from apps.mailing.services import MailingService
+from apps.shared.domain import parse_obj_as
 from apps.shared.encryption import decrypt_cbc, encrypt_cbc
 from apps.shared.exception import EncryptionError, ValidationError
 from apps.shared.query_params import QueryParams
@@ -118,7 +120,7 @@ from apps.workspaces.service.user_applet_access import UserAppletAccessService
 from infrastructure.database import atomic
 from infrastructure.database.mixins import HistoryAware
 from infrastructure.logger import logger
-from infrastructure.storage.cdn_client import CDNClient
+from infrastructure.storage.storage_client import StorageClient
 from infrastructure.utility.redis_client import RedisCache
 
 
@@ -150,46 +152,54 @@ class AnswerService:
     async def _create_respondent_answer(
         self, activity_answer: AppletAnswerCreate, device_id: str | None
     ) -> AnswerSchema:
-        await self._validate_respondent_answer(activity_answer)
-        return await self._create_answer(activity_answer, device_id)
+        flow_progress = await self._validate_respondent_answer(activity_answer)
+        return await self._create_answer(activity_answer, device_id, flow_progress)
 
     async def _create_anonymous_answer(
         self, activity_answer: AppletAnswerCreate, device_id: str | None
     ) -> AnswerSchema:
-        await self._validate_anonymous_answer(activity_answer)
-        return await self._create_answer(activity_answer, device_id)
+        flow_progress = await self._validate_anonymous_answer(activity_answer)
+        return await self._create_answer(activity_answer, device_id, flow_progress)
 
-    async def _validate_respondent_answer(self, activity_answer: AppletAnswerCreate) -> None:
-        await self._validate_answer(activity_answer)
+    async def _validate_respondent_answer(self, activity_answer: AppletAnswerCreate) -> FlowSubmissionProgress | None:
+        flow_progress = await self._validate_answer(activity_answer)
         await self._validate_applet_for_user_response(activity_answer.applet_id)
 
-    async def _validate_anonymous_answer(self, activity_answer: AppletAnswerCreate) -> None:
-        await self._validate_applet_for_anonymous_response(activity_answer.applet_id, activity_answer.version)
-        await self._validate_answer(activity_answer)
+        return flow_progress
 
-    async def _validate_answer(self, applet_answer: AppletAnswerCreate) -> None:  # noqa: C901
+    async def _validate_anonymous_answer(self, activity_answer: AppletAnswerCreate) -> FlowSubmissionProgress | None:
+        await self._validate_applet_for_anonymous_response(activity_answer.applet_id, activity_answer.version)
+        return await self._validate_answer(activity_answer)
+
+    async def _validate_answer(self, applet_answer: AppletAnswerCreate) -> FlowSubmissionProgress | None:  # noqa: C901
         pk = self._generate_history_id(applet_answer.version)
+
+        # Timestamp-based duplicate detection: when created_at provided, check for exact duplicate
+        # Each unique timestamp represents a distinct submission, bypassing occurrence limits
+        if applet_answer.created_at is not None:
+            created_at_ms = int(applet_answer.created_at.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+            existing_with_timestamp = await AnswersCRUD(self.answer_session).get_by_applet_activity_submit_or_user_id(
+                applet_answer.applet_id,
+                str(applet_answer.activity_id),
+                None,
+                applet_answer.submit_id,
+                created_at_ms,
+            )
+            if existing_with_timestamp:
+                raise ValidationError("Duplicate answer with same timestamp already exists")
+
         existed_answers = await AnswersCRUD(self.answer_session).get_by_submit_id(applet_answer.submit_id)
 
         activity_history_id = pk(applet_answer.activity_id)
         flow_history_id = pk(applet_answer.flow_id) if applet_answer.flow_id else None
-
-        activity_indexes = set()  # same activity is allowed multiple times in flow
-        latest_activity_index = None
-        if flow_history_id:
-            flow_histories = await FlowsHistoryCRUD(self.session).load_full(
-                [pk(applet_answer.flow_id)], load_activities=False
-            )
-            if not flow_histories:
+        flow_progress: FlowSubmissionProgress | None = None
+        # Only use occurrence-based flow validation when created_at is NOT provided
+        if flow_history_id and applet_answer.created_at is None:
+            flow_progress = FlowSubmissionProgress(self.session, self.answer_session)
+            await flow_progress.load(flow_history_id, applet_answer.submit_id)
+            if not flow_progress.has_flow_history:
                 raise ValidationError("Flow not found")
-            flow_history = next(iter(flow_histories))
-
-            # check activity in the flow
-            for i, item in enumerate(flow_history.items):
-                if item.activity_id == activity_history_id:
-                    activity_indexes.add(i)
-            latest_activity_index = len(flow_history.items) - 1
-            if not activity_indexes:
+            if not flow_progress.contains_activity(activity_history_id):
                 raise ValidationError("Activity not found in the flow")
 
         if existed_answers:
@@ -201,36 +211,58 @@ class AnswerService:
             if existed_answer.applet_id != applet_answer.applet_id:
                 raise WrongAnswerGroupAppletId()
             elif existed_answer.version != applet_answer.version:
-                raise WrongAnswerGroupVersion()
+                # For flow submissions, adopt the version from the existing answer group
+                # so in-progress flows can be completed after an applet version update
+                if applet_answer.flow_id:
+                    original_version = applet_answer.version
+                    applet_answer.version = existed_answer.version
+                    pk = self._generate_history_id(applet_answer.version)
+                    activity_history_id = pk(applet_answer.activity_id)
+                    flow_history_id = pk(applet_answer.flow_id)
+
+                    logger.info(
+                        "Corrected version for flow submission from %s to %s, submit_id %s",
+                        original_version,
+                        applet_answer.version,
+                        applet_answer.submit_id,
+                    )
+
+                    # Re-validate flow progress with the corrected version's history IDs
+                    flow_progress = FlowSubmissionProgress(self.session, self.answer_session)
+                    await flow_progress.load(flow_history_id, applet_answer.submit_id)
+                    if not flow_progress.has_flow_history:
+                        raise ValidationError("Flow not found")
+                    if not flow_progress.contains_activity(activity_history_id):
+                        raise ValidationError("Activity not found in the flow")
+                else:
+                    raise WrongAnswerGroupVersion()
             elif existed_answer.respondent_id != self.user_id:
                 raise WrongRespondentForAnswerGroup()
 
             if flow_history_id != existed_answer.flow_history_id:
                 raise ValidationError("Submit id duplicate error")
 
-            # check current answer is provided in right order in the flow, so prev activities already answered
-            prev_answers_count = len(existed_answers)
-            is_flow_completed = any(answer.is_flow_completed for answer in existed_answers)
-            if is_flow_completed:
+        if flow_progress:
+            if flow_progress.is_complete_before_current():
                 raise ValidationError("Flow is already completed")
-            if prev_answers_count not in activity_indexes:
-                assert latest_activity_index is not None
-                # allow latest activity for flow autocompletion FE logic
-                if not (
-                    prev_answers_count < latest_activity_index + 1
-                    and max(activity_indexes) == latest_activity_index
-                    and applet_answer.is_flow_completed
-                ):
-                    raise ValidationError("Wrong activity order in the flow")
 
-        elif flow_history_id and 0 not in activity_indexes:
-            # check first flow answer
-            raise ValidationError("Wrong activity order in the flow")
+            if not flow_progress.can_accept(activity_history_id):
+                raise ValidationError("Activity submission exceeds expected occurrences for this flow")
+
+            if existed_answers:
+                logger.info(
+                    "Allowing flow submission for flow %s, activity %s, submit_id %s",
+                    flow_history_id,
+                    activity_history_id,
+                    applet_answer.submit_id,
+                )
 
         activity_history = await ActivityHistoriesCRUD(self.session).get_by_id(activity_history_id)
 
         if not activity_history.applet_id.startswith(f"{applet_answer.applet_id}"):
             raise ActivityHistoryDoeNotExist()
+
+        return flow_progress
 
     async def _validate_applet_for_anonymous_response(self, applet_id: uuid.UUID, version: str) -> None:
         await AppletHistoryService(self.session, applet_id, version).get()
@@ -316,11 +348,40 @@ class AnswerService:
 
         return relation.relation
 
-    async def _create_answer(self, applet_answer: AppletAnswerCreate, device_id: str | None) -> AnswerSchema:
+    async def _create_answer(
+        self,
+        applet_answer: AppletAnswerCreate,
+        device_id: str | None,
+        flow_progress: FlowSubmissionProgress | None,
+    ) -> AnswerSchema:
         assert self.user_id
         pk = self._generate_history_id(applet_answer.version)
         created_at = applet_answer.created_at or datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         subject_crud = SubjectsCrud(self.session)
+
+        activity_history_id = pk(applet_answer.activity_id)
+        flow_history_id = pk(applet_answer.flow_id) if applet_answer.flow_id else None
+        client_flow_completed_flag = bool(applet_answer.is_flow_completed) if applet_answer.flow_id else None
+
+        is_flow_completed_backend = None
+        if applet_answer.flow_id:
+            if flow_progress:
+                is_flow_completed_backend = flow_progress.completion_state_after_add(activity_history_id)
+                if client_flow_completed_flag is not None and client_flow_completed_flag != is_flow_completed_backend:
+                    logger.info(
+                        "Flow completion mismatch for flow %s, activity %s, submit_id %s: client=%s backend=%s",
+                        flow_history_id,
+                        activity_history_id,
+                        applet_answer.submit_id,
+                        client_flow_completed_flag,
+                        is_flow_completed_backend,
+                    )
+            else:
+                is_flow_completed_backend = client_flow_completed_flag
+
+        migrated_data = None
+        if client_flow_completed_flag is not None:
+            migrated_data = {"client_flow_completed_flag": client_flow_completed_flag}
 
         respondent_subject = await subject_crud.get_user_subject(
             user_id=self.user_id, applet_id=applet_answer.applet_id
@@ -376,6 +437,7 @@ class AnswerService:
             )
 
         relation = await self._get_answer_relation(respondent_subject, source_subject, target_subject)
+
         answer = await AnswersCRUD(self.answer_session).create(
             AnswerSchema(
                 submit_id=applet_answer.submit_id,
@@ -383,11 +445,11 @@ class AnswerService:
                 applet_id=applet_answer.applet_id,
                 version=applet_answer.version,
                 applet_history_id=pk(applet_answer.applet_id),
-                flow_history_id=pk(applet_answer.flow_id) if applet_answer.flow_id else None,
-                activity_history_id=pk(applet_answer.activity_id),
+                flow_history_id=flow_history_id,
+                activity_history_id=activity_history_id,
                 respondent_id=self.user_id,
-                client=applet_answer.client.dict(),
-                is_flow_completed=bool(applet_answer.is_flow_completed) if applet_answer.flow_id else None,
+                client=applet_answer.client.model_dump(),
+                is_flow_completed=is_flow_completed_backend,
                 target_subject_id=target_subject.id,
                 source_subject_id=source_subject.id,
                 input_subject_id=input_subject.id,
@@ -395,6 +457,7 @@ class AnswerService:
                 consent_to_share=applet_answer.consent_to_share,
                 event_history_id=applet_answer.event_history_id,
                 device_id=device_id,
+                migrated_data=migrated_data,
             )
         )
         item_answer = applet_answer.answer
@@ -577,9 +640,9 @@ class AnswerService:
             flow_history_ids = set()
             for submission in submissions:
                 flow_id, _ = HistoryAware.split_id_version(submission.flow_history_id)
-                _submission_date = SubmissionDate.from_orm(submission)
+                _submission_date = SubmissionDate.model_validate(submission)
                 if _flow := flow_map.get(flow_id):
-                    _flow.answer_dates.append(_submission_date)  # type: ignore[arg-type]
+                    _flow.answer_dates.append(_submission_date)
                 else:
                     old_flow_submission_dates[flow_id].append(_submission_date)
                     flow_history_ids.add(submission.flow_history_id)
@@ -677,8 +740,8 @@ class AnswerService:
             )
 
         answer_result = ActivityAnswer(
-            **answer.dict(exclude={"migrated_data"}),
-            **answer.answer_item.dict(
+            **answer.model_dump(exclude={"migrated_data"}),
+            **answer.answer_item.model_dump(
                 include={
                     "user_public_key",
                     "answer",
@@ -804,8 +867,8 @@ class AnswerService:
                 is_completed = True
             answer_result.append(
                 ActivityAnswer(
-                    **answer.dict(exclude={"migrated_data"}),
-                    **answer.answer_item.dict(
+                    **answer.model_dump(exclude={"migrated_data"}),
+                    **answer.answer_item.model_dump(
                         include={
                             "user_public_key",
                             "answer",
@@ -1315,7 +1378,9 @@ class AnswerService:
                 repo_local.get_item_history_by_activity_history(list(activity_hist_ids)),
             )
 
-            activity_map = {activity.id_version: ActivityHistoryFull.from_orm(activity) for activity in activities}
+            activity_map = {
+                activity.id_version: ActivityHistoryFull.model_validate(activity) for activity in activities
+            }
             for item in items:
                 activity = activity_map.get(item.activity_id)
                 if activity:
@@ -1399,7 +1464,7 @@ class AnswerService:
             if not answer_item:
                 continue
             answer_item.items = activity_item_map.get(answer.activity_history_id, [])
-            activity_answer = AppletActivityAnswer.from_orm(answer_item)
+            activity_answer = AppletActivityAnswer.model_validate(answer_item)
             if answer_item.items:
                 activity = activity_map[answer_item.items[0].activity_id]
                 activity_answer.subscale_setting = activity.subscale_setting
@@ -1659,44 +1724,160 @@ class AnswerService:
                         activity_item_id=alert.activity_item_id,
                         answer_id=answer_id,
                         type=alert.type,
-                    ).dict(),
+                    ).model_dump(),
                 )
             except Exception as e:
                 sentry_sdk.capture_exception(e)
                 break
         await self.send_alert_mail(persons)
 
+    @staticmethod
+    def _filter_activity_flows(result: AppletCompletedEntities) -> None:
+        """
+        Filter activity flows to keep only the most relevant submission per flow/event/subject.
+
+        This method:
+        1. Keeps the last activity in each submission (by group_progress_history_submit_id)
+        2. For flows with multiple submissions:
+           - Groups by group_progress_id (without version or submit_id) to compare across submissions for all versions
+           - Picks the completed submission in each group with most recent timestamp
+           - Discards stale in-progress submissions that predate the most recent completion
+             (these are leftovers from attempts superseded by a restart-and-complete cycle)
+           - Picks the in-progress submission in each group with highest activity_flow_order
+           - Picks the more recent submission if both completed and in-progress exist
+
+        Modifies result.activity_flows in-place.
+        """
+        # Keep last activity in each submission (group by submit_id to separate attempts)
+        sorted_activity_flows = sorted(result.activity_flows, key=attrgetter("group_progress_history_submit_id"))
+        grouped_activity_flows = groupby(sorted_activity_flows, key=attrgetter("group_progress_history_submit_id"))
+
+        filtered_results = []
+        for group_progress_history_submit_id, activity_flows in grouped_activity_flows:
+            chosen = max(activity_flows, key=lambda x: (x.activity_flow_order or 0, x.end_time))
+            filtered_results.append(chosen)
+
+        result.activity_flows = filtered_results
+
+        # Filter to keep only the most relevant submission per flow/event/subject
+        # Group by flow/event/subject (without submit_id) to compare across submissions
+        # Use unversioned flow IDs so all versions are compared when not filtering by version
+        sorted_by_flow = sorted(result.activity_flows, key=attrgetter("group_progress_id"))
+        grouped_by_flow = groupby(sorted_by_flow, key=attrgetter("group_progress_id"))
+
+        filtered_flows = []
+        for group_progress_id, submissions in grouped_by_flow:
+            submissions_list = list(submissions)
+
+            # Separate completed and in-progress submissions
+            completed = [s for s in submissions_list if s.is_flow_completed is True]
+            in_progress = [s for s in submissions_list if s.is_flow_completed is False]
+
+            # Most recent completed flow
+            best_completed = max(
+                completed,
+                default=None,
+                key=attrgetter("end_time"),
+            )
+
+            # Discard stale in-progress submissions that predate the latest completion.
+            # These are leftovers from previous attempts that were superseded by a
+            # restart-and-complete cycle. Without this filter, a stale submission with
+            # a high activity_flow_order (e.g. order=3) would incorrectly beat a fresh
+            # restart (e.g. order=1) even though the stale one is no longer relevant.
+            if best_completed:
+                in_progress = [s for s in in_progress if s.end_time > best_completed.end_time]
+
+            # Farthest along in-progress flow on the latest version.
+            # Version tuple ensures correct numeric comparison (e.g. "10.0.0" > "9.0.0").
+            # Within the same version, pick the farthest completion (same-version restart).
+            best_in_progress = max(
+                in_progress,
+                default=None,
+                key=lambda x: (
+                    tuple(int(p) for p in x.version.split(".")),
+                    x.activity_flow_order or 0,
+                    x.end_time,
+                ),
+            )
+
+            if best_completed and best_in_progress:
+                # More recent between best completed flow and best in-progress flow
+                best_overall = max(
+                    [best_completed, best_in_progress],
+                    key=attrgetter("end_time"),
+                )
+                filtered_flows.append(best_overall)
+            elif best_completed:
+                filtered_flows.append(best_completed)
+            elif best_in_progress:
+                filtered_flows.append(best_in_progress)
+
+        result.activity_flows = filtered_flows
+
     async def get_completed_answers_data(
-        self, applet_id: uuid.UUID, version: str, from_date: datetime.date
+        self,
+        applet_id: uuid.UUID,
+        version: str | None,
+        from_date: datetime.date,
+        include_in_progress: bool = False,
     ) -> AppletCompletedEntities:
         assert self.user_id
+
+        # Get completed answers for applet from main or arbitrary database
         result = await AnswersCRUD(self.answer_session).get_completed_answers_data(
             applet_id,
             version,
             self.user_id,
             from_date,
+            include_in_progress=include_in_progress,
         )
+
+        # Get activity_flow_order from main database (flow_item_histories only exists there)
+        await AnswersCRUD(self.session).populate_activity_flow_orders(result)
+
+        if include_in_progress:
+            await AnswersCRUD(self.session).populate_flow_activity_ids(result)
+            self._filter_activity_flows(result)
+
         return result
 
     async def get_completed_answers_data_list(
         self,
-        applets_version_map: dict[uuid.UUID, str],
+        applets_version_map: Mapping[uuid.UUID, str | None],
         from_date: datetime.date,
+        filter_by_version: bool = False,
+        include_in_progress: bool = False,
     ) -> list[AppletCompletedEntities]:
         assert self.user_id
-        result = await AnswersCRUD(self.answer_session).get_completed_answers_data_list(
-            applets_version_map,
+
+        # Get copmleted answers for applets from main or arbitrary database
+        result_list = await AnswersCRUD(self.answer_session).get_completed_answers_data_list(
+            dict(applets_version_map),
             self.user_id,
             from_date,
+            filter_by_version=filter_by_version,
+            include_in_progress=include_in_progress,
         )
-        return result
+
+        # Get activity_flow_order from main database (flow_item_histories only exists there)
+        await AnswersCRUD(self.session).populate_activity_flow_orders(*result_list)
+
+        if include_in_progress:
+            # Populate flow_activity_ids for in-progress flows (for cross-device sync)
+            await AnswersCRUD(self.session).populate_flow_activity_ids(*result_list)
+            # Filter activity flows for each result using the shared helper method
+            for result in result_list:
+                self._filter_activity_flows(result)
+
+        return result_list
 
     async def is_answers_uploaded(
-        self, applet_id: uuid.UUID, activity_id: str, created_at: int, submit_id: uuid.UUID | None = None
+        self, applet_id: uuid.UUID, activity_id: str, submit_id: uuid.UUID | None = None, created_at: int | None = None
     ) -> bool:
         # check by submit id if provided otherwise by user_id
-        answers = await AnswersCRUD(self.answer_session).get_by_applet_activity_created_at(
-            applet_id, activity_id, created_at, self.user_id if not submit_id else None, submit_id
+        answers = await AnswersCRUD(self.answer_session).get_by_applet_activity_submit_or_user_id(
+            applet_id, activity_id, self.user_id if not submit_id else None, submit_id, created_at
         )
         if not answers:
             return False
@@ -1707,7 +1888,7 @@ class AnswerService:
     async def send_alert_mail(users: List[UserSchema]):
         domain = os.environ.get("ADMIN_DOMAIN", "")
         mail_service = MailingService()
-        schemas = pydantic.parse_obj_as(List[User], users)
+        schemas = parse_obj_as(List[User], users)
         email_list = [schema.email_encrypted for schema in schemas]
         return await mail_service.send(
             MessageSchema(
@@ -1832,7 +2013,7 @@ class AnswerService:
         self, assessment_id: uuid.UUID, answer_id: uuid.UUID
     ) -> AssessmentItem | None:
         schema = await AnswerItemsCRUD(self.answer_session).get_answer_assessment(assessment_id, answer_id)
-        return AssessmentItem.from_orm(schema) if schema else None
+        return AssessmentItem.model_validate(schema) if schema else None
 
     async def delete_assessment(self, assessment_id: uuid.UUID):
         return await AnswerItemsCRUD(self.answer_session).delete_assessment(assessment_id)
@@ -2269,7 +2450,7 @@ class ReportServerService:
     ):
         applet_full = await AppletHistoryService(self.session, applet_id, version).get_full(non_performance)
         applet_full.encryption = Encryption(**encryption)
-        return applet_full.dict(by_alias=True)
+        return applet_full.model_dump(by_alias=True)
 
     async def _get_user_info(self, subject_id: uuid.UUID):
         subject = await SubjectsCrud(self.session).get_by_id(subject_id)
@@ -2423,8 +2604,8 @@ class AnswerTransferService:
         session: AsyncSession,
         answer_session_source: AsyncSession,
         answer_session_target: AsyncSession,
-        storage_source: CDNClient,
-        storage_target: CDNClient,
+        storage_source: StorageClient,
+        storage_target: StorageClient,
     ):
         self.session = session
         self.answer_session_source = answer_session_source
@@ -2596,7 +2777,7 @@ class AnswerTransferService:
 
         # exclude found answers from deletion list
         answers_to_remove = answers_to_remove.difference(not_copied_items.keys())
-        not_copied_item_ids = set(itertools.chain.from_iterable(not_copied_items.values()))
+        not_copied_item_ids = set(chain.from_iterable(not_copied_items.values()))
         return AnswersCopyCheckResult(
             total_answers=total_answers,
             not_copied_answers=not_copied_answers,
@@ -2612,15 +2793,15 @@ class AnswerTransferService:
 
     async def get_copied_files(self, applet_id: uuid.UUID):
         files_target = await self._get_applet_files_list(self.answer_session_source, self.storage_target, applet_id)
-        target_checksum = {file[CDNClient.KEY_KEY]: file[CDNClient.KEY_CHECKSUM] for file in files_target}
+        target_checksum = {file[StorageClient.KEY_KEY]: file[StorageClient.KEY_CHECKSUM] for file in files_target}
         del files_target
         files_source = await self._get_applet_files_list(self.answer_session_source, self.storage_source, applet_id)
         total_files = len(files_source)
         files_not_copied = set()
         files_to_remove = set()
         for file in files_source:
-            key = file[CDNClient.KEY_KEY]
-            if target_checksum.get(key, None) == file[CDNClient.KEY_CHECKSUM]:
+            key = file[StorageClient.KEY_KEY]
+            if target_checksum.get(key, None) == file[StorageClient.KEY_CHECKSUM]:
                 files_to_remove.add(key)
             else:
                 files_not_copied.add(key)

@@ -9,10 +9,8 @@ import uuid
 from typing import BinaryIO, Optional, TypeVar, cast
 
 import typer
-from pydantic import parse_obj_as
 from rich import print
 from sqlalchemy import Date, and_, case, false, func, literal, null, select, text
-from sqlalchemy.cimmutabledict import immutabledict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.activities.db.schemas import ActivityHistorySchema as ActivityHistory
@@ -26,16 +24,17 @@ from apps.job.errors import JobStatusError
 from apps.job.service import JobService
 from apps.schedule.db.schemas import EventSchema
 from apps.schedule.domain.constants import PeriodicityType
+from apps.shared.domain import parse_obj_as
 from apps.shared.domain.base import PublicModel
 from apps.subjects.db.schemas import SubjectSchema
 from apps.workspaces.crud.user_applet_access import UserAppletAccessCRUD
 from apps.workspaces.db.schemas.user_applet_access import UserAppletAccessSchema
 from apps.workspaces.domain.constants import Role
-from config import settings
+from config import get_settings, settings
 from infrastructure.commands.utils import coro
 from infrastructure.database import atomic, session_manager
-from infrastructure.storage.buckets import get_operations_bucket
-from infrastructure.storage.cdn_client import CDNClient, ObjectNotFoundError
+from infrastructure.storage.storage import get_operations_storage
+from infrastructure.storage.storage_client import ObjectNotFoundError, StorageClient
 
 app = typer.Typer()
 
@@ -97,8 +96,8 @@ class RawRow(PublicModel):
     schedule_end_time: datetime.time
     event_id: uuid.UUID
     event_type: PeriodicityType
-    start_date: datetime.date | None
-    end_date: datetime.date | None
+    start_date: datetime.date | None = None
+    end_date: datetime.date | None = None
     selected_date: datetime.date
 
     @property
@@ -153,7 +152,7 @@ def create_csv(data: list[dict], columns: list | None = None, append_to: BinaryI
     return None
 
 
-async def save_csv(path: str, data: list[dict], cdn_client: CDNClient, columns: list | None = None):
+async def save_csv(path: str, data: list[dict], cdn_client: StorageClient, columns: list | None = None):
     if f := create_csv(data, columns):
         await cdn_client.upload(path, f)
 
@@ -193,11 +192,11 @@ async def _export_flows(applet_id: uuid.UUID, path_prefix: str):
         )
         res = await session.execute(
             query,
-            execution_options=immutabledict({"synchronize_session": False}),
+            execution_options={"synchronize_session": False},
         )
         data = res.all()
 
-    cdn_client = await get_operations_bucket()
+    cdn_client = await get_operations_storage(get_settings())
     key = cdn_client.generate_key(path_prefix, str(applet_id), PATH_FLOW_FILE_NAME)
     await save_csv(key, parse_obj_as(list[dict], data), cdn_client)
 
@@ -436,10 +435,10 @@ async def export_flow_schedule(
                 schedule_start_time=row.schedule_start_time.strftime(OUTPUT_TIME_FORMAT),
                 schedule_end_time=row.schedule_end_time.strftime(OUTPUT_TIME_FORMAT),
                 event_id=row.event_id,
-            ).dict()
+            ).model_dump()
             result.append(outrow)
 
-        cdn_client = await get_operations_bucket()
+        cdn_client = await get_operations_storage(get_settings())
         unique_prefix = f"{applet_id}/flow-schedule"
 
         prev_filename = PATH_USER_FLOW_SCHEDULE_FILE_NAME.format(date=scheduled_date - datetime.timedelta(days=1))
@@ -620,10 +619,10 @@ async def export_activity_schedule(
                 schedule_start_time=row.schedule_start_time.strftime(OUTPUT_TIME_FORMAT),
                 schedule_end_time=row.schedule_end_time.strftime(OUTPUT_TIME_FORMAT),
                 event_id=row.event_id,
-            ).dict()
+            ).model_dump()
             result.append(outrow)
 
-        cdn_client = await get_operations_bucket()
+        cdn_client = await get_operations_storage(get_settings())
         unique_prefix = f"{applet_id}/activity-schedule"
 
         prev_filename = PATH_USER_ACTIVITY_SCHEDULE_FILE_NAME.format(date=scheduled_date - datetime.timedelta(days=1))

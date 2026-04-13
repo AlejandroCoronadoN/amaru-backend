@@ -5,6 +5,7 @@ from asgi_correlation_id import CorrelationIdMiddleware
 from asyncpg import InvalidPasswordError
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import ORJSONResponse  # Fast, efficient JSON response
 from fastapi.routing import APIRouter
 
 import apps.activities.router as activities
@@ -42,6 +43,7 @@ from infrastructure.http.exceptions import (
     sqlalchemy_database_error_handler,
 )
 from infrastructure.lifespan import shutdown, startup
+from infrastructure.logger import logger
 
 # Declare your routers here
 routers: Iterable[APIRouter] = (
@@ -98,6 +100,7 @@ def create_app():
     # Create base FastAPI application
     app = FastAPI(
         description=f"Commit id: <b>{settings.commit_id}</b><br>Version: <b>{settings.version}</b>",
+        default_response_class=ORJSONResponse,
         debug=settings.debug,
     )
 
@@ -122,8 +125,7 @@ def create_app():
     app.add_exception_handler(InvalidPasswordError, sqlalchemy_database_error_handler)
     app.add_exception_handler(Exception, python_base_error_handler)
 
-    # TODO: Remove when oasdiff starts support OpenAPI 3.1
-    # https://github.com/Tufin/oasdiff/issues/52
-    app.openapi_version = "3.0.3"
+    if settings.cdn.bucket_answer_override or settings.cdn.bucket_override or settings.cdn.bucket_operation_override:
+        logger.warning("Application starting up with some or all DR settings enabled...")
 
     return app

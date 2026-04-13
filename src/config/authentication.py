@@ -1,43 +1,61 @@
 import datetime
 
-from pydantic import BaseSettings, Field, validator
+from pydantic import BaseModel, field_validator
 
 
-class AccessTokenSettings(BaseSettings):
-    secret_key: str = Field("", env="AUTHENTICATION__ACCESS_TOKEN__SECRET_KEY")
+class AccessTokenSettings(BaseModel):
+    secret_key: str
     # Set in minutes
     expiration: int = 30
 
-    @validator("secret_key")
+    @field_validator("secret_key")
+    @classmethod
     def check_secret_key(cls, v: str) -> str:
         if not v:
             raise ValueError("Please specify AUTHENTICATION__ACCESS_TOKEN__SECRET_KEY variable")
         return v
 
 
-class RefreshTokenSettings(BaseSettings):
-    secret_key: str = Field("", env="AUTHENTICATION__REFRESH_TOKEN__SECRET_KEY")
+class RefreshTokenSettings(BaseModel):
+    secret_key: str
     # Set in minutes
     expiration: int = 540
 
     transition_key: str | None = None
     transition_expire_date: datetime.date | None = None
 
-    @validator("secret_key")
+    @field_validator("secret_key")
+    @classmethod
     def check_secret_key(cls, v: str) -> str:
         if not v:
             raise ValueError("Please specify AUTHENTICATION__REFRESH_TOKEN__SECRET_KEY variable")
         return v
 
 
-class PasswordRecoverSettings(BaseSettings):
+class PasswordRecoverSettings(BaseModel):
     # Set in seconds
     expiration: int = 900
 
 
-class AuthenticationSettings(BaseSettings):
+class MFATokenSettings(BaseModel):
+    """Settings for temporary MFA verification tokens."""
+
+    secret_key: str
+    # Set in minutes (matches Redis session TTL)
+    expiration: int = 5
+
+    @field_validator("secret_key")
+    @classmethod
+    def check_secret_key(cls, v: str) -> str:
+        if not v:
+            raise ValueError("Please specify AUTHENTICATION__MFA_TOKEN__SECRET_KEY variable")
+        return v
+
+
+class AuthenticationSettings(BaseModel):
     access_token: AccessTokenSettings
     refresh_token: RefreshTokenSettings
     algorithm: str = "HS256"
     token_type: str = "Bearer"
     password_recover: PasswordRecoverSettings = PasswordRecoverSettings()
+    mfa_token: MFATokenSettings

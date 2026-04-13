@@ -196,7 +196,7 @@ class TestAnswerActivityItems(BaseTest):
         answer_create: AppletAnswerCreate,
     ):
         arbitrary_client.login(tom)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.version = "0.0.0"
         response = await arbitrary_client.post(self.answer_url, data=data)
         assert response.status_code == http.HTTPStatus.BAD_REQUEST
@@ -232,11 +232,14 @@ class TestAnswerActivityItems(BaseTest):
         assert response.status_code == 404
 
     async def test_public_answer_activity_items_create_for_respondent(
-        self, arbitrary_session: AsyncSession, arbitrary_client: TestClient, public_answer_create: AppletAnswerCreate
+        self,
+        arbitrary_session: AsyncSession,
+        arbitrary_client: TestClient,
+        answer_create_public_applet: AppletAnswerCreate,
     ):
-        response = await arbitrary_client.post(self.public_answer_url, data=public_answer_create)
+        response = await arbitrary_client.post(self.public_answer_url, data=answer_create_public_applet)
         assert response.status_code == 201, response.json()
-        await assert_answer_exist_on_arbitrary(str(public_answer_create.submit_id), arbitrary_session)
+        await assert_answer_exist_on_arbitrary(str(answer_create_public_applet.submit_id), arbitrary_session)
 
     async def test_answer_skippable_activity_items_create_for_respondent(
         self,
@@ -348,7 +351,7 @@ class TestAnswerActivityItems(BaseTest):
     ):
         arbitrary_client.login(tom)
 
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[0].id
         data.activity_id = applet_with_flow.activities[0].id
@@ -391,7 +394,7 @@ class TestAnswerActivityItems(BaseTest):
     ):
         arbitrary_client.login(tom)
 
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[0].id
         data.activity_id = applet_with_flow.activities[0].id
@@ -599,7 +602,7 @@ class TestAnswerActivityItems(BaseTest):
             f"{general_activity.id}_{applet_with_reviewable_activity.version}",
             f"{review_activity.id}_{applet_with_reviewable_activity.version}",
         ]
-        assert not assessment["itemsLast"] == general_activity.dict()["items"][0]
+        assert not assessment["itemsLast"] == general_activity.model_dump()["items"][0]
         assert not assessment["items"]
 
     @pytest.mark.usefixtures("assessment_arbitrary")
@@ -790,7 +793,7 @@ class TestAnswerActivityItems(BaseTest):
         assert response.json()["count"] == 0
 
         created_at = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.created_at = created_at
 
         response = await arbitrary_client.post(self.answer_url, data=data)
@@ -920,13 +923,22 @@ class TestAnswerActivityItems(BaseTest):
             "id",
             "answerId",
             "submitId",
+            "version",
             "targetSubjectId",
             "scheduledEventId",
             "localEndDate",
             "localEndTime",
+            "startTime",
+            "endTime",
+            "isFlowCompleted",
+            "activityFlowOrder",
         }
         assert activity_answer_data["answerId"] == str(answer_arbitrary.id)
+        assert activity_answer_data["version"] == answer_arbitrary.version
         assert activity_answer_data["localEndTime"] == str(answer_create.answer.local_end_time)
+        # Standalone activities have no flow info
+        assert activity_answer_data["isFlowCompleted"] is None
+        assert activity_answer_data["activityFlowOrder"] is None
 
     async def test_applets_completions(
         self,
@@ -956,7 +968,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_with_answer = next(i for i in data if i["id"] == str(answer_arbitrary.applet_id))
 
         assert applet_with_answer["id"] == str(answer_arbitrary.applet_id)
-        assert applet_with_answer["version"] == answer_arbitrary.version
+        assert applet_with_answer["version"] is None
 
     async def test_check_existance_answer_exists(
         self, arbitrary_client: TestClient, tom: User, answer_arbitrary: AnswerSchema
@@ -965,8 +977,6 @@ class TestAnswerActivityItems(BaseTest):
         data = {
             "applet_id": str(answer_arbitrary.applet_id),
             "activity_id": answer_arbitrary.activity_history_id.split("_")[0],
-            # On backend we devide on 1000
-            "created_at": answer_arbitrary.created_at.timestamp() * 1000,
         }
         resp = await arbitrary_client.post(self.check_existence_url, data=data)
         assert resp.status_code == http.HTTPStatus.OK
@@ -974,10 +984,7 @@ class TestAnswerActivityItems(BaseTest):
 
     @pytest.mark.parametrize(
         "column,value",
-        (
-            ("activity_id", "00000000-0000-0000-0000-000000000000_99"),
-            ("created_at", datetime.datetime.now(datetime.UTC).timestamp() * 1000),
-        ),
+        (("activity_id", "00000000-0000-0000-0000-000000000000_99"),),
     )
     async def test_check_existance_answer_does_not_exist(
         self, arbitrary_client: TestClient, tom: User, answer_arbitrary: AnswerSchema, column: str, value: str
@@ -986,7 +993,6 @@ class TestAnswerActivityItems(BaseTest):
         data = {
             "applet_id": str(answer_arbitrary.applet_id),
             "activity_id": answer_arbitrary.activity_history_id.split("_")[0],
-            "created_at": answer_arbitrary.created_at.timestamp(),
             column: value,
         }
         resp = await arbitrary_client.post(self.check_existence_url, data=data)
@@ -1000,7 +1006,6 @@ class TestAnswerActivityItems(BaseTest):
         data = {
             "applet_id": str(applet_one.id),
             "activity_id": answer_arbitrary.activity_history_id.split("_")[0],
-            "created_at": answer_arbitrary.created_at.timestamp(),
         }
         resp = await arbitrary_client.post(self.check_existence_url, data=data)
         assert resp.status_code == http.HTTPStatus.OK

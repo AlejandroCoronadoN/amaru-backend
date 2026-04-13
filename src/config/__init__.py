@@ -1,6 +1,9 @@
+from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseSettings
+from fastapi import Depends
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from config.alerts import AlertsSettings
 from config.anonymous_respondent import AnonymousRespondent
@@ -11,9 +14,11 @@ from config.cors import CorsSettings
 from config.database import DatabaseSettings
 from config.logs import Logs
 from config.mailing import MailingSettings
+from config.mfa import MFASettings
 from config.multiinformant import MultiInformantSettings
 from config.notification import FirebaseCloudMessagingSettings
 from config.oneup_health import OneUpHealthSettings
+from config.password import PasswordSettings
 from config.prolific_respondent import ProlificRespondent
 from config.rabbitmq import RabbitMQSettings
 from config.redis import RedisSettings
@@ -44,6 +49,8 @@ class Settings(BaseSettings):
 
     # Authentication
     authentication: AuthenticationSettings
+    mfa: MFASettings = MFASettings()
+    password: PasswordSettings = PasswordSettings()
 
     # Encryption
     secrets: SecretSettings = SecretSettings()
@@ -79,16 +86,16 @@ class Settings(BaseSettings):
     # NOTE: This config is used by SQLAlchemy for imports
     migrations_apps: list[str]
 
-    super_admin = SuperAdmin()
+    super_admin: SuperAdmin = SuperAdmin()
 
-    anonymous_respondent = AnonymousRespondent()
-    prolific_respondent = ProlificRespondent()
+    anonymous_respondent: AnonymousRespondent = AnonymousRespondent()
+    prolific_respondent: ProlificRespondent = ProlificRespondent()
 
-    task_answer_encryption = AnswerEncryption()
-    task_audio_file_convert = AudioFileConvert()
-    task_image_convert = ImageConvert()
+    task_answer_encryption: AnswerEncryption = AnswerEncryption()
+    task_audio_file_convert: AudioFileConvert = AudioFileConvert()
+    task_image_convert: ImageConvert = ImageConvert()
 
-    applet_ema = AppletEMASettings()
+    applet_ema: AppletEMASettings = AppletEMASettings()
 
     logs: Logs = Logs()
 
@@ -100,9 +107,7 @@ class Settings(BaseSettings):
     def uploads_dir(self):
         return self.root_dir.parent / "uploads"
 
-    class Config:
-        env_nested_delimiter = "__"
-        env_file = ".env"
+    model_config = SettingsConfigDict(env_file=".env", env_nested_delimiter="__", extra="ignore")
 
 
 # Load settings
@@ -117,12 +122,12 @@ settings = Settings(
         "applets",
         "activities",
         "activity_flows",
+        "activity_assignments",
         "themes",
         "logs",
         "schedule",
         "answers",
         "folders",
-        "answers",
         "invitations",
         "workspaces",
         "transfer_ownership",
@@ -132,5 +137,16 @@ settings = Settings(
         "job",
         "subjects",
         "integrations",
+        "integrations.loris",
     ],
 )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Get settings.  Useful for DI and dependency_overrides in tests"""
+    return settings
+
+
+# Dependency injection helper
+AppSettings = Annotated[Settings, Depends(get_settings)]

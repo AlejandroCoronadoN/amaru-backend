@@ -60,10 +60,12 @@ class ActivityService:
                 is_reviewable=activity_data.is_reviewable,
                 response_is_editable=activity_data.response_is_editable,
                 is_hidden=activity_data.is_hidden,
-                scores_and_reports=activity_data.scores_and_reports.dict()
+                scores_and_reports=activity_data.scores_and_reports.model_dump(mode="json")
                 if activity_data.scores_and_reports
                 else None,
-                subscale_setting=activity_data.subscale_setting.dict() if activity_data.subscale_setting else None,
+                subscale_setting=activity_data.subscale_setting.model_dump(mode="json")
+                if activity_data.subscale_setting
+                else None,
                 order=index + 1,
                 report_included_item_name=activity_data.report_included_item_name,  # noqa: E501
                 extra_fields=activity_data.extra_fields,
@@ -81,11 +83,11 @@ class ActivityService:
                     activity_id=activity_id,
                     question=item.question,
                     response_type=item.response_type,
-                    response_values=item.response_values.dict() if item.response_values else None,
-                    config=item.config.dict(),
+                    response_values=item.response_values,
+                    config=item.config,
                     name=item.name,
                     is_hidden=item.is_hidden,
-                    conditional_logic=item.conditional_logic.dict() if item.conditional_logic else None,
+                    conditional_logic=item.conditional_logic,
                     allow_edit=item.allow_edit,
                     extra_fields=item.extra_fields,
                 )
@@ -102,7 +104,7 @@ class ActivityService:
 
         for activity_schema in activity_schemas:
             activity_schema.key = activity_id_key_map[activity_schema.id]
-            activity = ActivityFull.from_orm(activity_schema)
+            activity = ActivityFull.model_validate(activity_schema)
             activities.append(activity)
             activity_id_map[activity.id] = activity
 
@@ -155,10 +157,12 @@ class ActivityService:
                     is_reviewable=activity_data.is_reviewable,
                     response_is_editable=activity_data.response_is_editable,
                     is_hidden=activity_data.is_hidden,
-                    scores_and_reports=activity_data.scores_and_reports.dict()
+                    scores_and_reports=activity_data.scores_and_reports.model_dump(mode="json")
                     if activity_data.scores_and_reports
                     else None,
-                    subscale_setting=activity_data.subscale_setting.dict() if activity_data.subscale_setting else None,
+                    subscale_setting=activity_data.subscale_setting.model_dump(mode="json")
+                    if activity_data.subscale_setting
+                    else None,
                     order=index + 1,
                     report_included_item_name=(activity_data.report_included_item_name),
                     performance_task_type=activity_data.performance_task_type,
@@ -171,10 +175,9 @@ class ActivityService:
                     # Implement logging for the age_screen and gender_screen items to trigger alerts
                     # in Datadog for the Greek version of the applet after translations were rolled back.
                     # TODO: Remove when full Greek support is available in Admin Panel [M2-8678](https://mindlogger.atlassian.net/browse/M2-8678)
-                    logger.info(  # type: ignore
+                    logger.info(
                         f"Creating {item.name} item for activity {activity_id} in applet_id {applet_id}",
-                        applet_id=str(applet_id),
-                        operation=f"update_{item.name}",
+                        extra={"applet_id": str(applet_id), "operation": f"update_{item.name}"},
                     )
 
                 prepared_activity_items.append(
@@ -184,9 +187,9 @@ class ActivityService:
                         activity_id=activity_id,
                         question=item.question,
                         response_type=item.response_type,
-                        response_values=item.response_values.dict() if item.response_values else None,
-                        config=item.config.dict(),
-                        conditional_logic=item.conditional_logic.dict() if item.conditional_logic else None,
+                        response_values=item.response_values,
+                        config=item.config,
+                        conditional_logic=item.conditional_logic,
                         allow_edit=item.allow_edit,
                         is_hidden=item.is_hidden,
                     )
@@ -199,7 +202,7 @@ class ActivityService:
 
         for activity_schema in activity_schemas:
             activity_schema.key = activity_id_key_map[activity_schema.id]
-            activity = ActivityFull.from_orm(activity_schema)
+            activity = ActivityFull.model_validate(activity_schema)
             activities.append(activity)
             activity_id_map[activity.id] = activity
 
@@ -326,7 +329,7 @@ class ActivityService:
         activity_map = dict()
         for schema in schemas:
             schema.key = uuid.uuid4()
-            activity = ActivityFull.from_orm(schema)
+            activity = ActivityFull.model_validate(schema)
             activities.append(activity)
             activity_map[activity.id] = activity
 
@@ -448,7 +451,7 @@ class ActivityService:
             ActivityHistoriesCRUD,
         ]
         for crud in crud_list:
-            await crud(self.session).update_by_id(activity_id, **schema.dict(by_alias=False, exclude_unset=True))
+            await crud(self.session).update_by_id(activity_id, **schema.model_dump(by_alias=False, exclude_unset=True))
 
     async def get_info_by_applet_id(self, applet_id: uuid.UUID, language: str) -> list[ActivityBaseInfo]:
         schemas = await ActivitiesCRUD(self.session).get_by_applet_id(applet_id, is_reviewable=False)

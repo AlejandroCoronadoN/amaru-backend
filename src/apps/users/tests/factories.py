@@ -4,6 +4,9 @@ from apps.users.domain import (
     ChangePasswordRequest,
     PasswordRecoveryApproveRequest,
     PasswordRecoveryInfo,
+    TOTPInitiateResponse,
+    TOTPVerifyRequest,
+    TOTPVerifyResponse,
     UserCreateRequest,
     UserUpdateRequest,
 )
@@ -16,6 +19,9 @@ __all__ = [
     "PasswordRecoveryApproveRequestFactory",
     "CacheEntryFactory",
     "PasswordRecoveryInfoFactory",
+    "TOTPInitiateResponseFactory",
+    "TOTPVerifyRequestFactory",
+    "TOTPVerifyResponseFactory",
 ]
 
 
@@ -29,10 +35,13 @@ class UserUpdateRequestFactory(ModelFactory):
 
 class PasswordUpdateRequestFactory(ModelFactory):
     __model__ = ChangePasswordRequest
+    password = "NewPass12345!"
+    prev_password = "OldPass12345!"
 
 
 class PasswordRecoveryApproveRequestFactory(ModelFactory):
     __model__ = PasswordRecoveryApproveRequest
+    password = "NewPass12345!"
 
 
 class PasswordRecoveryInfoFactory(ModelFactory):
@@ -41,3 +50,15 @@ class PasswordRecoveryInfoFactory(ModelFactory):
 
 class CacheEntryFactory(ModelFactory):
     __model__ = CacheEntry
+
+
+class TOTPInitiateResponseFactory(ModelFactory):
+    __model__ = TOTPInitiateResponse
+
+
+class TOTPVerifyRequestFactory(ModelFactory):
+    __model__ = TOTPVerifyRequest
+
+
+class TOTPVerifyResponseFactory(ModelFactory):
+    __model__ = TOTPVerifyResponse

@@ -1,17 +1,25 @@
 import asyncio
 import uuid
+from typing import Optional
 
-from fastapi import Depends
+from fastapi import Depends, Query
 
 from apps.activities.crud import ActivitiesCRUD
+from apps.activities.crud.activity_history import ActivityHistoriesCRUD
+from apps.activities.crud.activity_item_history import ActivityItemHistoriesCRUD
 from apps.activities.domain.activity import (
     ActivitiesMetadata,
     ActivityLanguageWithItemsMobileDetailPublic,
     ActivityOrFlowWithAssignmentsPublic,
+    ActivitySingleLanguageWithItemsDetail,
     ActivitySingleLanguageWithItemsDetailPublic,
     ActivitySubjectMetadata,
     ActivityWithAssignmentDetailsPublic,
 )
+from apps.activities.domain.activity_item import (
+    ActivityItemSingleLanguageDetail,
+)
+from apps.activities.errors import ActivityDoeNotExist
 from apps.activities.filters import AppletActivityFilter
 from apps.activities.services.activity import ActivityItemService, ActivityService
 from apps.activity_assignments.service import ActivityAssignmentService
@@ -38,17 +46,92 @@ from infrastructure.database.deps import get_session
 from infrastructure.http import get_language
 
 
+def _get_by_language(values: dict, language: str) -> str:
+    """Return value for the given language key, or the first available value."""
+    try:
+        return values[language]
+    except KeyError:
+        return next(iter(values.values()), "")
+
+
+async def _get_activity_from_history(
+    session,
+    activity_id: uuid.UUID,
+    version: str,
+    language: str,
+) -> tuple[ActivitySingleLanguageWithItemsDetail, uuid.UUID]:
+    """Fetch an activity from the history table and convert it to single-language format.
+
+    Returns a tuple of (activity_detail, applet_id) where applet_id is the
+    raw applet UUID extracted from the history record's applet_id field
+    (which has the format "{applet_uuid}_{version}").
+    """
+    id_version = f"{activity_id}_{version}"
+    schema = await ActivityHistoriesCRUD(session).get_by_id(id_version)
+
+    # Extract raw applet UUID from the history applet_id ("{uuid}_{version}")
+    applet_id = uuid.UUID(schema.applet_id.split("_")[0])
+
+    item_schemas = await ActivityItemHistoriesCRUD(session).get_by_activity_id_version(id_version)
+    items = [
+        ActivityItemSingleLanguageDetail(
+            id=item.id,
+            activity_id=activity_id,
+            question=_get_by_language(item.question, language),
+            response_type=item.response_type,
+            config=item.config,
+            response_values=item.response_values,
+            order=item.order,
+            name=item.name,
+            conditional_logic=item.conditional_logic,
+            allow_edit=item.allow_edit,
+            is_hidden=item.is_hidden,
+        )
+        for item in item_schemas
+    ]
+
+    activity = ActivitySingleLanguageWithItemsDetail(
+        id=schema.id,
+        name=schema.name,
+        description=_get_by_language(schema.description, language),
+        splash_screen=schema.splash_screen,
+        image=schema.image,
+        show_all_at_once=schema.show_all_at_once,
+        is_skippable=schema.is_skippable,
+        is_reviewable=schema.is_reviewable,
+        response_is_editable=schema.response_is_editable,
+        order=schema.order,
+        is_hidden=schema.is_hidden,
+        scores_and_reports=schema.scores_and_reports,
+        subscale_setting=schema.subscale_setting,
+        items=items,
+        created_at=schema.created_at,
+    )
+
+    return activity, applet_id
+
+
 async def activity_retrieve(
     activity_id: uuid.UUID,
     user: User = Depends(get_current_user),
     language: str = Depends(get_language),
     session=Depends(get_session),
+    version: Optional[str] = Query(None, description="Applet version to fetch from history"),
 ) -> Response[ActivitySingleLanguageWithItemsDetailPublic]:
     async with atomic(session):
-        schema = await ActivitiesCRUD(session).get_by_id(activity_id)
-        await CheckAccessService(session, user.id).check_applet_detail_access(schema.applet_id)
-        activity = await ActivityService(session, user.id).get_single_language_by_id(activity_id, language)
-    result = ActivitySingleLanguageWithItemsDetailPublic.from_orm(activity)
+        if version:
+            # Fetch from history table for a specific applet version.
+            # Used when resuming a flow whose activity may have been deleted
+            # from the current applet version but is preserved in history.
+            activity, applet_id = await _get_activity_from_history(session, activity_id, version, language)
+            await CheckAccessService(session, user.id).check_applet_detail_access(applet_id)
+        else:
+            schema = await ActivitiesCRUD(session).get_by_id(activity_id)
+            if schema is None:
+                raise ActivityDoeNotExist()
+            await CheckAccessService(session, user.id).check_applet_detail_access(schema.applet_id)
+            activity = await ActivityService(session, user.id).get_single_language_by_id(activity_id, language)
+    result = ActivitySingleLanguageWithItemsDetailPublic.model_validate(activity)
     return Response(result=result)
 
 
@@ -62,7 +145,7 @@ async def public_activity_retrieve(
             session, uuid.UUID("00000000-0000-0000-0000-000000000000")
         ).get_public_single_language_by_id(id_, language)
 
-    return Response(result=ActivitySingleLanguageWithItemsDetailPublic.from_orm(activity))
+    return Response(result=ActivitySingleLanguageWithItemsDetailPublic.model_validate(activity))
 
 
 async def applet_activities(
@@ -91,7 +174,7 @@ async def applet_activities(
             subject_future,
             activities_future,
         )
-        applet_detail = AppletSingleLanguageDetailMobilePublic.from_orm(applet)
+        applet_detail = AppletSingleLanguageDetailMobilePublic.model_validate(applet)
         respondent_meta = SubjectsService.to_respondent_meta(subject)
 
         if filters.has_submitted or filters.has_score:
@@ -138,7 +221,7 @@ async def applet_activities_for_subject(
 
         for activity in activities:
             activity_with_assignment = ActivityWithAssignmentDetailsPublic(
-                **activity.dict(exclude={"report_included_activity_name", "report_included_item_name"})
+                **activity.model_dump(exclude={"report_included_activity_name", "report_included_item_name"})
             )
             activity_with_assignment.assignments = [
                 assignment for assignment in assignments if assignment.activity_id == activity.id
@@ -149,7 +232,7 @@ async def applet_activities_for_subject(
 
         for flow in flows:
             flow_with_assignment = FlowWithAssignmentDetailsPublic(
-                **flow.dict(exclude={"created_at", "report_included_activity_name", "report_included_item_name"})
+                **flow.model_dump(exclude={"created_at", "report_included_activity_name", "report_included_item_name"})
             )
             flow_with_assignment.assignments = [
                 assignment for assignment in assignments if assignment.activity_flow_id == flow.id
@@ -211,7 +294,7 @@ async def applet_activities_for_target_subject(
 
         result.append(
             ActivityOrFlowWithAssignmentsPublic(
-                **activity_or_flow.dict(),
+                **activity_or_flow.model_dump(),
                 assignments=activity_or_flow_assignments,
             )
         )
@@ -272,7 +355,7 @@ async def applet_activities_for_respondent_subject(
 
         result.append(
             ActivityOrFlowWithAssignmentsPublic(
-                **activity_or_flow.dict(),
+                **activity_or_flow.model_dump(),
                 assignments=activity_or_flow_assignments,
             )
         )

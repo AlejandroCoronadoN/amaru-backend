@@ -5,11 +5,18 @@ import jwt
 
 from apps.authentication.domain.login import UserLoginRequest
 from apps.authentication.domain.token import InternalToken, JWTClaim, TokenPayload, TokenPurpose
-from apps.authentication.errors import BadCredentials, InvalidCredentials
+from apps.authentication.errors import (
+    BadCredentials,
+    InvalidCredentials,
+    MFATokenExpiredError,
+    MFATokenInvalidError,
+    MFATokenMalformedError,
+)
 from apps.authentication.services.core import TokensService
 from apps.shared.bcrypt import get_password_hash, verify
 from apps.users.cruds.user import UsersCRUD
 from apps.users.domain import User
+from apps.users.password_validation import PasswordValidator
 from config import settings
 
 __all__ = ["AuthenticationService"]
@@ -34,6 +41,72 @@ class AuthenticationService:
         return encoded_jwt
 
     @staticmethod
+    def create_mfa_token(mfa_session_id: str) -> str:
+        """
+        Create JWT token for MFA verification.
+        Args:
+            mfa_session_id (str): The Redis session ID for MFA.
+        Returns:
+            str: Encoded JWT token for MFA.
+        """
+        expires_delta = timedelta(minutes=settings.authentication.mfa_token.expiration)
+        expire = datetime.now(timezone.utc) + expires_delta
+
+        to_encode = {
+            JWTClaim.mfa_session_id: mfa_session_id,  # Redis session ID
+            JWTClaim.exp: expire,  # Expiration time stamp
+            JWTClaim.jti: str(uuid.uuid4()),  # Token ID to prevent replay
+            "purpose": TokenPurpose.MFA,  # Token type
+        }
+
+        encoded_jwt = jwt.encode(
+            to_encode,
+            settings.authentication.mfa_token.secret_key,
+            algorithm=settings.authentication.algorithm,
+        )
+
+        return encoded_jwt
+
+    @staticmethod
+    def decode_mfa_token(token: str) -> str:
+        """
+        Decode and validate an MFA JWT token with comprehensive error handling.
+
+        Args:
+            token (str): The encoded JWT token for MFA.
+
+        Returns:
+            str: The MFA session ID from the token payload.
+
+        Raises:
+            MFATokenExpiredError: If token has expired
+            MFATokenMalformedError: If token format is invalid
+            MFATokenInvalidError: For other validation failures
+        """
+        try:
+            payload = jwt.decode(
+                token,
+                settings.authentication.mfa_token.secret_key,
+                algorithms=[settings.authentication.algorithm],
+            )
+        except jwt.ExpiredSignatureError:
+            raise MFATokenExpiredError()
+        except jwt.InvalidSignatureError:
+            raise MFATokenInvalidError()
+        except jwt.DecodeError:
+            raise MFATokenMalformedError()
+        except Exception as e:
+            # Catch-all for unexpected jwt errors
+            raise MFATokenInvalidError() from e
+
+        # Validate required claims exist
+        mfa_session_id = payload.get(JWTClaim.mfa_session_id)
+        if not mfa_session_id:
+            raise MFATokenMalformedError()
+
+        return mfa_session_id
+
+    @staticmethod
     def create_refresh_token(data: dict) -> str:
         to_encode = data.copy()
         expires_delta = timedelta(minutes=settings.authentication.refresh_token.expiration)
@@ -49,14 +122,20 @@ class AuthenticationService:
 
     @staticmethod
     def verify_password(plain_password: str, hashed_password: str, raise_exception=True) -> bool:
-        valid = verify(plain_password, hashed_password)
-        if not valid and raise_exception:
+        normalized = PasswordValidator.normalize(plain_password)
+        if verify(normalized, hashed_password):
+            return True
+        # Fallback: try without normalization for pre-existing hashes
+        if normalized != plain_password and verify(plain_password, hashed_password):
+            return True
+        if raise_exception:
             raise BadCredentials()
-        return valid
+        return False
 
     @staticmethod
     def get_password_hash(password: str) -> str:
-        return get_password_hash(password)
+        normalized = PasswordValidator.normalize(password)
+        return get_password_hash(normalized)
 
     async def authenticate_user(self, user_login_schema: UserLoginRequest) -> User:
         user: User = await UsersCRUD(self.session).get_by_email(email=user_login_schema.email)
@@ -80,6 +159,94 @@ class AuthenticationService:
             )
         )
         return refresh_token
+
+    @staticmethod
+    def create_download_recovery_codes_token(user_id: uuid.UUID) -> str:
+        """
+        Create a short-lived JWT token for downloading recovery codes.
+
+        This token is issued after successful TOTP verification and allows
+        the user to download their recovery codes within a limited time window.
+
+        Args:
+            user_id (uuid.UUID): The user's UUID
+
+        Returns:
+            str: Encoded JWT token for download authorization
+
+        Token Payload:
+            - sub: user_id (string)
+            - purpose: "download_recovery_codes"
+            - exp: current time + 5 minutes
+            - jti: unique token ID
+        """
+        expires_delta = timedelta(seconds=settings.mfa.download_token_expiration_seconds)
+        expire = datetime.now(timezone.utc) + expires_delta
+
+        to_encode = {
+            JWTClaim.sub: str(user_id),
+            "purpose": TokenPurpose.DOWNLOAD_RECOVERY_CODES,
+            JWTClaim.exp: expire,
+            JWTClaim.jti: str(uuid.uuid4()),
+        }
+
+        encoded_jwt = jwt.encode(
+            to_encode,
+            settings.authentication.mfa_token.secret_key,  # Reuse MFA token secret
+            algorithm=settings.authentication.algorithm,
+        )
+
+        return encoded_jwt
+
+    @staticmethod
+    def validate_download_recovery_codes_token(token: str) -> uuid.UUID:
+        """
+        Validate and decode a download recovery codes JWT token.
+
+        Args:
+            token (str): The encoded JWT token
+
+        Returns:
+            uuid.UUID: The user_id from the token
+
+        Raises:
+            MFATokenExpiredError: If token has expired
+            MFATokenMalformedError: If token format is invalid or missing required claims
+            MFATokenInvalidError: For signature validation failures or wrong purpose
+        """
+        try:
+            payload = jwt.decode(
+                token,
+                settings.authentication.mfa_token.secret_key,
+                algorithms=[settings.authentication.algorithm],
+            )
+        except jwt.ExpiredSignatureError:
+            raise MFATokenExpiredError()
+        except jwt.InvalidSignatureError:
+            raise MFATokenInvalidError()
+        except jwt.DecodeError:
+            raise MFATokenMalformedError()
+        except Exception as e:
+            raise MFATokenInvalidError() from e
+
+        # Validate required claims
+        user_id_str = payload.get(JWTClaim.sub)
+        purpose = payload.get("purpose")
+
+        if not user_id_str or not purpose:
+            raise MFATokenMalformedError()
+
+        # Validate purpose matches
+        if purpose != TokenPurpose.DOWNLOAD_RECOVERY_CODES:
+            raise MFATokenInvalidError()
+
+        # Convert user_id string to UUID
+        try:
+            user_id = uuid.UUID(user_id_str)
+        except (ValueError, AttributeError):
+            raise MFATokenMalformedError()
+
+        return user_id
 
     @staticmethod
     def extract_token_payload(token: str, key: str) -> TokenPayload:

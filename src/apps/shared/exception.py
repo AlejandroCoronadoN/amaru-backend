@@ -21,8 +21,11 @@ class BaseError(Exception):
 
     status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
     type = ExceptionTypes.UNDEFINED
+    error_code: str | None = None  # Error code for frontend localization
 
     def __init__(self, *args, **kwargs):
+        # Extract metadata if provided
+        self.metadata = kwargs.pop("metadata", None)
         self.kwargs = kwargs
         self.updated_message = None
         if self.args and not self.message_is_template:

@@ -151,6 +151,7 @@ class InvitationCRUD(BaseCRUD[InvitationSchema]):
         )
         query = query.where(InvitationSchema.email.in_(emails))
         query = query.where(InvitationSchema.status.in_([InvitationStatus.PENDING, InvitationStatus.APPROVED]))
+        query = query.order_by(InvitationSchema.created_at.asc())
         db_result = await self._execute(query)
         results = {}
         for invitation, applet_name, secret_id, nickname, first_name, last_name in db_result.all():
@@ -254,17 +255,17 @@ class InvitationCRUD(BaseCRUD[InvitationSchema]):
                 meta=invitation.meta,
                 nickname=nickname,
                 secret_user_id=secret_id,
-                **invitation_detail_base.dict(),
+                **invitation_detail_base.model_dump(),
             )
         elif invitation.role == Role.REVIEWER:
             return InvitationDetailReviewer(
                 meta=invitation.meta,
-                **invitation_detail_base.dict(),
+                **invitation_detail_base.model_dump(),
             )
         else:
             return InvitationDetail(
                 meta={},
-                **invitation_detail_base.dict(),
+                **invitation_detail_base.model_dump(),
             )
 
     async def get_pending_invitation(self, email: str, applet_id: uuid.UUID) -> InvitationRespondent:

@@ -121,7 +121,7 @@ class InvitationsService:
             "invitor_id": self._user.id,
             "status": InvitationStatus.PENDING,
             "user_id": invited_user_id,
-            "meta": meta.dict(),
+            "meta": meta.model_dump(),
             "tag": schema.tag,
         }
         pending_invitation = await self.invitations_crud.get_pending_invitation(schema.email, applet_id)
@@ -133,15 +133,20 @@ class InvitationsService:
             )
         else:
             invitation_schema = await self.invitations_crud.save(InvitationSchema(**payload))
-        invitation_internal: InvitationRespondent = InvitationRespondent.from_orm(invitation_schema)
+        invitation_internal: InvitationRespondent = InvitationRespondent.model_validate(invitation_schema)
 
         applet = await AppletsCRUD(self.session).get_by_id(invitation_internal.applet_id)
 
         # Send email to the user
         service = MailingService()
+        subject_text = service.get_localized_text_template(
+            template_name="invitation",
+            language=schema.language,
+            applet_name=applet.display_name,
+        )
         message = MessageSchema(
             recipients=[schema.email],
-            subject=self._get_invitation_subject(applet),
+            subject=subject_text,
             body=service.get_localized_html_template(
                 template_name=self._get_email_template_name(invited_user_id),
                 language=schema.language,
@@ -193,7 +198,7 @@ class InvitationsService:
             "last_name": schema.last_name,
             "user_id": invited_user_id,
             "nickname": None,
-            "meta": meta.dict(),
+            "meta": meta.model_dump(),
             "tag": SubjectTag.TEAM,
             "title": schema.title,
         }
@@ -207,7 +212,7 @@ class InvitationsService:
             )
         else:
             invitation_schema = await self.invitations_crud.save(InvitationSchema(**payload))
-        invitation_internal = InvitationReviewer.from_orm(invitation_schema)
+        invitation_internal = InvitationReviewer.model_validate(invitation_schema)
 
         applet = await AppletsCRUD(self.session).get_by_id(invitation_internal.applet_id)
 
@@ -282,7 +287,7 @@ class InvitationsService:
             )
         else:
             invitation_schema = await self.invitations_crud.save(InvitationSchema(**payload))
-        invitation_internal = InvitationManagers.from_orm(invitation_schema)
+        invitation_internal = InvitationManagers.model_validate(invitation_schema)
 
         applet = await AppletsCRUD(self.session).get_by_id(invitation_internal.applet_id)
 

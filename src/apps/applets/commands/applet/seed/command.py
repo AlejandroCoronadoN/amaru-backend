@@ -5,9 +5,8 @@ from itertools import groupby
 from typing import cast
 
 import typer
-from pydantic import EmailStr, NonNegativeInt
+from pydantic import NonNegativeInt
 from sqlalchemy import update
-from sqlalchemy.cimmutabledict import immutabledict
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,11 +95,11 @@ async def update_subject_details(
 
     query = query.values(**values)
     query = query.returning(SubjectSchema)
-    db_result = await session.execute(query, execution_options=immutabledict({"synchronize_session": False}))
+    db_result = await session.execute(query, execution_options={"synchronize_session": False})
     mappings = db_result.mappings().all()
     updated_subject = SubjectSchema(**mappings[0])
 
-    return Subject.from_orm(updated_subject)
+    return Subject.model_validate(updated_subject)
 
 
 async def create_and_update_new_event(
@@ -218,7 +217,7 @@ async def update_first_event_version(
     query = query.where(EventSchema.id == existing_event.id)
     query = query.values(**values)
     query = query.returning(EventSchema)
-    db_result = await session.execute(query, execution_options=immutabledict({"synchronize_session": False}))
+    db_result = await session.execute(query, execution_options={"synchronize_session": False})
     mappings = db_result.mappings().all()
     updated_event = EventSchema(**mappings[0])
 
@@ -235,7 +234,7 @@ async def update_first_event_version(
         "is_deleted": is_deleted,
     }
     history_query = history_query.values(**history_values)
-    await session.execute(history_query, execution_options=immutabledict({"synchronize_session": False}))
+    await session.execute(history_query, execution_options={"synchronize_session": False})
 
     # Update `applet_events` table
     applet_events_query = update(AppletEventsSchema)
@@ -246,7 +245,7 @@ async def update_first_event_version(
         created_at=new_event_created_at,
         updated_at=new_event_created_at,
     )
-    await session.execute(applet_events_query, execution_options=immutabledict({"synchronize_session": False}))
+    await session.execute(applet_events_query, execution_options={"synchronize_session": False})
 
 
 async def update_subsequent_event_version(
@@ -311,7 +310,7 @@ async def update_subsequent_event_version(
     query = query.where(EventSchema.id == existing_event.id)
     query = query.values(**values)
     query = query.returning(EventSchema)
-    db_result = await session.execute(query, execution_options=immutabledict({"synchronize_session": False}))
+    db_result = await session.execute(query, execution_options={"synchronize_session": False})
     updated_event = EventSchema(**db_result.mappings().all()[0])
 
     existing_id_version = f"{existing_event.id}_{updated_schedule.version}"
@@ -329,7 +328,7 @@ async def update_subsequent_event_version(
         "is_deleted": event_data.is_deleted,
     }
     history_query = history_query.values(**history_values)
-    await session.execute(history_query, execution_options=immutabledict({"synchronize_session": False}))
+    await session.execute(history_query, execution_options={"synchronize_session": False})
 
     # Update `applet_events` table
     applet_events_query = update(AppletEventsSchema)
@@ -340,7 +339,7 @@ async def update_subsequent_event_version(
         created_at=event_data.created_at,
         updated_at=event_data.created_at,
     )
-    await session.execute(applet_events_query, execution_options=immutabledict({"synchronize_session": False}))
+    await session.execute(applet_events_query, execution_options={"synchronize_session": False})
 
 
 async def find_schema_user(
@@ -366,7 +365,7 @@ async def create_schema_user(session: AsyncSession, user_config: UserConfig) -> 
     user_service = UserService(session)
     schema_user = await user_service.create_user(
         UserCreate(
-            email=EmailStr(user_config.email),
+            email=user_config.email,
             first_name=user_config.first_name,
             last_name=user_config.last_name,
             password=user_config.password,
@@ -384,7 +383,7 @@ async def create_schema_user(session: AsyncSession, user_config: UserConfig) -> 
     }
 
     update_query = update_query.values(**values)
-    await session.execute(update_query, execution_options=immutabledict({"synchronize_session": False}))
+    await session.execute(update_query, execution_options={"synchronize_session": False})
 
     return schema_user
 
@@ -442,7 +441,7 @@ async def create_subjects(
             created_subject = await subject_service.create(
                 SubjectCreate(
                     applet_id=applet.id,
-                    email=EmailStr(subject_user.email_encrypted) if subject_user else None,
+                    email=subject_user.email_encrypted if subject_user else None,
                     creator_id=applet_owner.id,
                     user_id=subject_user.id if subject_user else None,
                     language="en",
@@ -478,7 +477,7 @@ async def create_subjects(
             ) = await invitation_service.send_respondent_invitation(
                 applet_id=applet.id,
                 schema=InvitationRespondentRequest(
-                    email=EmailStr(subject_user.email_encrypted),
+                    email=subject_user.email_encrypted,
                     language=InvitationLanguage.EN,
                     first_name=subject_user.first_name,
                     last_name=subject_user.last_name,
@@ -493,7 +492,7 @@ async def create_subjects(
             invitation = await invitation_service.send_reviewer_invitation(
                 applet_id=applet.id,
                 schema=InvitationReviewerRequest(
-                    email=EmailStr(subject_user.email_encrypted),
+                    email=subject_user.email_encrypted,
                     language=InvitationLanguage.EN,
                     first_name=subject_user.first_name,
                     last_name=subject_user.last_name,
@@ -509,7 +508,7 @@ async def create_subjects(
             invitation = await invitation_service.send_managers_invitation(
                 applet_id=applet.id,
                 schema=InvitationManagersRequest(
-                    email=EmailStr(subject_user.email_encrypted),
+                    email=subject_user.email_encrypted,
                     language=InvitationLanguage.EN,
                     first_name=subject_user.first_name,
                     last_name=subject_user.last_name,
@@ -687,7 +686,7 @@ def prepare_applet_data(
 
     if applet.report_server:
         report_server = applet.report_server
-        create_data.report_server_ip = report_server.ip_address
+        create_data.report_server_ip = str(report_server.ip_address)
         create_data.report_public_key = report_server.public_key
         create_data.report_recipients = report_server.recipients
         create_data.report_include_user_id = report_server.include_user_id

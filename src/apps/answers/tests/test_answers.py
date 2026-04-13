@@ -10,7 +10,6 @@ from typing import Any, AsyncGenerator, Tuple, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from pydantic import EmailStr
 from pytest import Config, FixtureRequest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +30,7 @@ from apps.answers.domain import (
     ItemAnswerCreate,
 )
 from apps.answers.service import AnswerService
+from apps.applets.db.schemas import AppletSchema
 from apps.applets.domain.applet_create_update import AppletUpdate
 from apps.applets.domain.applet_full import AppletFull
 from apps.applets.errors import InvalidVersionError
@@ -88,12 +88,34 @@ async def sam(sam_create: UserCreate, global_session: AsyncSession, pytestconfig
 
 
 @pytest.fixture(scope="session", autouse=True)
+async def olive(olive_create: UserCreate, global_session: AsyncSession, pytestconfig: Config) -> AsyncGenerator:
+    crud = UsersCRUD(global_session)
+    user = await _get_or_create_user(
+        crud, olive_create, global_session, uuid.UUID("b1f5f3e2-3c4b-4d2a-9f1e-8f3c6d7e9a12")
+    )
+    yield user
+    if not pytestconfig.getoption("--keepdb"):
+        await crud._delete(id=user.id)
+        await global_session.commit()
+
+
+@pytest.fixture(scope="session", autouse=True)
 def sam_create() -> UserCreate:
     return UserCreate(
-        email=EmailStr("sam@mindlogger.com"),
-        password="Test1234!",
+        email="sam@mindlogger.com",
+        password="Test12345!",
         first_name="Sam",
         last_name="Smith",
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def olive_create() -> UserCreate:
+    return UserCreate(
+        email="olive@mindlogger.com",
+        password="Test12345!",
+        first_name="Olive",
+        last_name="Johnson",
     )
 
 
@@ -104,13 +126,31 @@ async def applet_one_sam_respondent(session: AsyncSession, applet_one: AppletFul
 
 
 @pytest.fixture
+async def applet_one_olive_respondent(
+    session: AsyncSession, applet_one: AppletFull, tom: User, olive: User
+) -> AppletFull:
+    await UserAppletAccessService(session, tom.id, applet_one.id).add_role(olive.id, Role.RESPONDENT)
+    return applet_one
+
+
+@pytest.fixture
 async def applet_one_sam_subject(session: AsyncSession, applet_one: AppletFull, sam: User) -> Subject:
     applet_id = applet_one.id
     user_id = sam.id
     query = select(SubjectSchema).where(SubjectSchema.user_id == user_id, SubjectSchema.applet_id == applet_id)
     res = await session.execute(query, execution_options={"synchronize_session": False})
     model = res.scalars().one()
-    return Subject.from_orm(model)
+    return Subject.model_validate(model)
+
+
+@pytest.fixture
+async def applet_one_olive_subject(session: AsyncSession, applet_one: AppletFull, olive: User) -> Subject:
+    applet_id = applet_one.id
+    user_id = olive.id
+    query = select(SubjectSchema).where(SubjectSchema.user_id == user_id, SubjectSchema.applet_id == applet_id)
+    res = await session.execute(query, execution_options={"synchronize_session": False})
+    model = res.scalars().one()
+    return Subject.model_validate(model)
 
 
 @pytest.fixture
@@ -175,6 +215,153 @@ def tom_answer_assessment_create_data(tom, applet_with_reviewable_activity) -> A
         item_ids=[applet_with_reviewable_activity.activities[1].items[0].id],
         reviewer_public_key=f"{tom.id}",
         assessment_version_id=f"{activity_assessment_id}_{applet_with_reviewable_activity.version}",
+    )
+
+
+@pytest.fixture
+async def olive_answer_on_applet_one(
+    session: AsyncSession,
+    applet_one_olive_subject: Subject,
+    applet_one: AppletFull,
+) -> AnswerSchema:
+    answer_service = AnswerService(session, applet_one_olive_subject.user_id)
+    return await answer_service.create_answer(
+        AppletAnswerCreate(
+            applet_id=applet_one.id,
+            version=applet_one.version,
+            submit_id=uuid.uuid4(),
+            activity_id=applet_one.activities[0].id,
+            answer=ItemAnswerCreate(
+                item_ids=[applet_one.activities[0].items[0].id],
+                start_time=datetime.datetime.now(datetime.UTC),
+                end_time=datetime.datetime.now(datetime.UTC),
+                user_public_key=applet_one_olive_subject.user_id,
+            ),
+            client=ClientMeta(app_id=f"{uuid.uuid4()}", app_version="1.1", width=984, height=623),
+            consent_to_share=False,
+        )
+    )
+
+
+@pytest.fixture
+async def olive_answer_and_create(
+    session: AsyncSession,
+    olive: User,
+    tom: User,
+    answer_create: AppletAnswerCreate,
+) -> Tuple[AnswerSchema, AppletAnswerCreate]:
+    await UserAppletAccessService(session, tom.id, answer_create.applet_id).add_role(olive.id, Role.RESPONDENT)
+    subject = await SubjectsService(session, olive.id).get_by_user_and_applet(olive.id, answer_create.applet_id)
+    if not subject:
+        subject = await SubjectsService(session, olive.id).create(
+            SubjectCreate(
+                applet_id=answer_create.applet_id,
+                first_name="Olive",
+                last_name="Johnson",
+                creator_id=tom.id,
+                secret_user_id=olive.id,
+            )
+        )
+    ans = await AnswerService(session, olive.id).create_answer(answer_create)
+    return ans, answer_create
+
+
+@pytest.fixture
+async def olive_assigned_three_applets_one_answer(
+    session: AsyncSession,
+    olive: User,
+    tom: User,
+    applet: AppletFull,
+    applet_one: AppletFull,
+    applet_two: AppletFull,
+    answer_create: AppletAnswerCreate,
+) -> tuple[AnswerSchema, AppletAnswerCreate]:
+    """Assign Olive to applet, applet_one, applet_two and submit one answer."""
+    # Grant the respondent role on all three applets
+    for app in (applet, applet_one, applet_two):
+        await UserAppletAccessService(session, tom.id, app.id).add_role(olive.id, Role.RESPONDENT)
+    # Ensure Olive’s subject on the applet that answer_create references
+    subject = await SubjectsService(session, olive.id).get_by_user_and_applet(olive.id, answer_create.applet_id)
+    if not subject:
+        subject = await SubjectsService(session, olive.id).create(
+            SubjectCreate(
+                applet_id=answer_create.applet_id,
+                first_name="Olive",
+                last_name="Johnson",
+                creator_id=tom.id,
+                secret_user_id=olive.id,
+            )
+        )
+    ans = await AnswerService(session, olive.id).create_answer(answer_create)
+    return ans, answer_create
+
+
+@pytest.fixture
+async def olive_assigned_two_applets_different_versions(
+    session: AsyncSession,
+    tom: User,
+    olive: User,
+    applet_one: AppletFull,
+    applet_two: AppletFull,
+) -> list[AppletFull]:
+    """
+    Assign Olive to two existing applets (applet_one and applet_two) for the
+    version-difference test. We rely on the versions already defined
+    in those fixtures instead of creating new applets via AppletService.
+
+    If the versions of these applets happen to be equal, the test will update one
+    of them via the session in the test itself.
+    """
+    for app in (applet_one, applet_two):
+        await UserAppletAccessService(session, tom.id, app.id).add_role(olive.id, Role.RESPONDENT)
+
+    await session.commit()
+    return [applet_one, applet_two]
+
+
+@pytest.fixture
+async def olive_assigned_applet_with_flow_three_answers(
+    session: AsyncSession,
+    olive: User,
+    tom: User,
+    applet_with_flow: AppletFull,
+    answer_create_applet_with_flow: AppletAnswerCreate,
+    in_progress_answer_create_applet_with_flow: AppletAnswerCreate,
+    standalone_answer_create_applet_with_flow: AppletAnswerCreate,
+) -> tuple[AnswerSchema, AppletAnswerCreate, AnswerSchema, AppletAnswerCreate, AnswerSchema, AppletAnswerCreate]:
+    """
+    Assign Olive to applet with flow with three answers.
+
+    Answers for three cases:
+    1. completed flow
+    2. in-progress flow
+    3. standalone activity
+    """
+    await UserAppletAccessService(session, tom.id, applet_with_flow.id).add_role(olive.id, Role.RESPONDENT)
+    subject = await SubjectsService(session, olive.id).get_by_user_and_applet(olive.id, applet_with_flow.id)
+    if not subject:
+        subject = await SubjectsService(session, olive.id).create(
+            SubjectCreate(
+                applet_id=applet_with_flow.id,
+                first_name="Olive",
+                last_name="Johnson",
+                creator_id=tom.id,
+                secret_user_id=olive.id,
+            )
+        )
+
+    answer_service = AnswerService(session, olive.id)
+    ans_applet_with_flow = await answer_service.create_answer(answer_create_applet_with_flow)
+    in_progress_ans_applet_with_flow = await answer_service.create_answer(in_progress_answer_create_applet_with_flow)
+    standalone_ans_applet_with_flow = await answer_service.create_answer(standalone_answer_create_applet_with_flow)
+
+    return (
+        ans_applet_with_flow,
+        answer_create_applet_with_flow,
+        in_progress_ans_applet_with_flow,
+        in_progress_answer_create_applet_with_flow,
+        standalone_ans_applet_with_flow,
+        standalone_answer_create_applet_with_flow,
     )
 
 
@@ -361,12 +548,13 @@ async def tom_answer_activity_flow_incomplete(
     session: AsyncSession, tom: User, applet_with_flow: AppletFull
 ) -> AnswerSchema:
     answer_service = AnswerService(session, tom.id)
+    # Use flow[1] which has 3 activities and only submit the first one to create truly incomplete flow
     return await answer_service.create_answer(
         AppletAnswerCreate(
             applet_id=applet_with_flow.id,
             version=applet_with_flow.version,
             submit_id=uuid.uuid4(),
-            flow_id=applet_with_flow.activity_flows[0].id,
+            flow_id=applet_with_flow.activity_flows[1].id,
             is_flow_completed=False,
             activity_id=applet_with_flow.activities[0].id,
             answer=ItemAnswerCreate(
@@ -409,7 +597,7 @@ def applet_with_flow_answer_create(applet_with_flow: AppletFull) -> list[AppletA
             **answer_data,
             consent_to_share=False,
         ),
-        # flow#2 submission#1
+        # flow#2 submission#1 (flow[1] has 3 activities)
         AppletAnswerCreate(
             submit_id=submit_id,
             flow_id=applet_with_flow.activity_flows[1].id,
@@ -426,9 +614,18 @@ def applet_with_flow_answer_create(applet_with_flow: AppletFull) -> list[AppletA
         AppletAnswerCreate(
             submit_id=submit_id,
             flow_id=applet_with_flow.activity_flows[1].id,
-            is_flow_completed=True,
+            is_flow_completed=False,
             activity_id=applet_with_flow.activities[1].id,
             answer=ItemAnswerCreate(item_ids=[applet_with_flow.activities[1].items[0].id], **answer_item_data),
+            **answer_data,
+            consent_to_share=False,
+        ),
+        AppletAnswerCreate(
+            submit_id=submit_id,
+            flow_id=applet_with_flow.activity_flows[1].id,
+            is_flow_completed=True,
+            activity_id=applet_with_flow.activities[2].id,
+            answer=ItemAnswerCreate(item_ids=[applet_with_flow.activities[2].items[0].id], **answer_item_data),
             **answer_data,
             consent_to_share=False,
         ),
@@ -627,7 +824,7 @@ async def tom_answer_activity_flow_not_completed(
 async def applet__with_deleted_activities_and_answers(
     session: AsyncSession, tom: User, applet__with_ordered_activities: AppletFull
 ):
-    data = AppletUpdate(**applet__with_ordered_activities.dict())
+    data = AppletUpdate(**applet__with_ordered_activities.model_dump())
     applet_service = AppletService(session, tom.id)
     answer_service = AnswerService(session, tom.id)
     applet_id = applet__with_ordered_activities.id
@@ -649,7 +846,7 @@ async def applet__with_deleted_activities_and_answers(
         )
         await answer_service.create_answer(create_data)
     # delete first two activities
-    data.activities = [ActivityUpdate(**a.dict()) for a in applet__with_ordered_activities.activities[2:]]
+    data.activities = [ActivityUpdate(**a.model_dump()) for a in applet__with_ordered_activities.activities[2:]]
     return await applet_service.update(applet_id, data)
 
 
@@ -682,7 +879,7 @@ async def applet__with_deleted_and_order(
         )
         await answer_service.create_answer(create_data)
     applet_with_flow.activity_flows = [applet_with_flow.activity_flows[1]]
-    data = applet_with_flow.dict()
+    data = applet_with_flow.model_dump()
     for i in range(len(data["activity_flows"])):
         activity_flow = data["activity_flows"][i]
         for j in range(len(activity_flow["items"])):
@@ -760,6 +957,8 @@ class TestAnswerActivityItems(BaseTest):
 
     activity_answers_url = "/answers/applet/{applet_id}/activities/{activity_id}/answers"
     flow_submissions_url = "/answers/applet/{applet_id}/flows/{flow_id}/submissions"
+    applet_answers_completions_url = "/answers/applet/{applet_id}/completions"
+    applets_answers_completions_url = "/answers/applet/completions"
     applet_submissions_list_url = "/answers/applet/{applet_id}/submissions"
     applet_answers_export_url = "/answers/applet/{applet_id}/data"
     applet_answers_completions_url = "/answers/applet/{applet_id}/completions"
@@ -856,7 +1055,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_one_user_subject: Subject,
     ):
         client.login(tom)
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
         data.input_subject_id = applet_one_lucy_subject.id
         data.target_subject_id = applet_one_user_subject.id
         data.source_subject_id = applet_one_user_subject.id
@@ -873,7 +1072,7 @@ class TestAnswerActivityItems(BaseTest):
         answer_create: AppletAnswerCreate,
     ):
         client.login(tom)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.version = "0.0.0"
         response = await client.post(self.answer_url, data=data)
         assert response.status_code == http.HTTPStatus.BAD_REQUEST
@@ -901,7 +1100,7 @@ class TestAnswerActivityItems(BaseTest):
 
         assert response.status_code == http.HTTPStatus.OK
 
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         event = next((event for event in applet_default_events if event.activity_id == answer_create.activity_id), None)
         assert event
         data.event_history_id = f"{event.id}_{event.version}"
@@ -913,7 +1112,7 @@ class TestAnswerActivityItems(BaseTest):
         self,
         client: TestClient,
         tom: User,
-        answer_with_flow_create: AppletAnswerCreate,
+        answer_create_applet_with_flow: AppletAnswerCreate,
         applet_with_flow_default_events,
         device_create_data,
     ):
@@ -931,9 +1130,13 @@ class TestAnswerActivityItems(BaseTest):
 
         assert response.status_code == http.HTTPStatus.OK
 
-        data = answer_with_flow_create.copy(deep=True)
+        data = answer_create_applet_with_flow.model_copy(deep=True)
         event = next(
-            (event for event in applet_with_flow_default_events if event.flow_id == answer_with_flow_create.flow_id),
+            (
+                event
+                for event in applet_with_flow_default_events
+                if event.flow_id == answer_create_applet_with_flow.flow_id
+            ),
             None,
         )
         assert event
@@ -946,7 +1149,7 @@ class TestAnswerActivityItems(BaseTest):
         self, client: TestClient, tom: User, answer_create: AppletAnswerCreate
     ):
         client.login(tom)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.event_history_id = str(uuid.uuid4())
         response = await client.post(self.answer_url, data=data)
 
@@ -957,7 +1160,7 @@ class TestAnswerActivityItems(BaseTest):
         self, client: TestClient, tom: User, answer_create: AppletAnswerCreate, applet_default_events
     ):
         client.login(tom)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         event = next((event for event in applet_default_events if event.activity_id == answer_create.activity_id), None)
         assert event
         data.event_history_id = f"{event.id}_{event.version}"
@@ -973,7 +1176,7 @@ class TestAnswerActivityItems(BaseTest):
         answer_create: AppletAnswerCreate,
     ):
         client.login(tom)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         response = await client.post(self.answer_url, data=data)
         assert response.status_code == http.HTTPStatus.CREATED
 
@@ -992,7 +1195,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_with_flow: AppletFull,
     ):
         client.login(tom)
-        data: AppletAnswerCreate = answer_create.copy(deep=True)
+        data: AppletAnswerCreate = answer_create.model_copy(deep=True)
         data.submit_id = uuid.uuid4()
         data.applet_id = applet_with_flow.id
         data.activity_id = applet_with_flow.activities[0].id
@@ -1017,7 +1220,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_with_flow: AppletFull,
     ):
         client.login(tom)
-        data: AppletAnswerCreate = answer_create.copy(deep=True)
+        data: AppletAnswerCreate = answer_create.model_copy(deep=True)
         data.submit_id = uuid.uuid4()
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[0].id
@@ -1037,7 +1240,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_with_flow: AppletFull,
     ):
         client.login(tom)
-        data: AppletAnswerCreate = answer_create.copy(deep=True)
+        data: AppletAnswerCreate = answer_create.model_copy(deep=True)
         data.submit_id = uuid.uuid4()
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[1].id
@@ -1062,7 +1265,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_with_flow_duplicated_activities: AppletFull,
     ):
         client.login(tom)
-        data: AppletAnswerCreate = answer_create.copy(deep=True)
+        data: AppletAnswerCreate = answer_create.model_copy(deep=True)
         data.submit_id = uuid.uuid4()
         data.applet_id = applet_with_flow_duplicated_activities.id
         data.flow_id = applet_with_flow_duplicated_activities.activity_flows[0].id
@@ -1083,7 +1286,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_with_flow: AppletFull,
     ):
         client.login(tom)
-        data: AppletAnswerCreate = answer_create.copy(deep=True)
+        data: AppletAnswerCreate = answer_create.model_copy(deep=True)
         data.submit_id = uuid.uuid4()
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[1].id
@@ -1105,24 +1308,30 @@ class TestAnswerActivityItems(BaseTest):
         applet_with_flow: AppletFull,
     ):
         client.login(tom)
-        data: AppletAnswerCreate = answer_create.copy(deep=True)
+        data: AppletAnswerCreate = answer_create.model_copy(deep=True)
         data.submit_id = uuid.uuid4()
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[1].id
         data.activity_id = applet_with_flow.activity_flows[1].items[1].activity_id
 
-        response = await client.post(self.answer_url, data=data)
-        assert response.status_code == http.HTTPStatus.BAD_REQUEST
-
-        # different submit_id for second activity
-        data.activity_id = applet_with_flow.activity_flows[1].items[0].activity_id
-
+        # With our out-of-order fix, submitting the second activity first is now allowed
         response = await client.post(self.answer_url, data=data)
         assert response.status_code == http.HTTPStatus.CREATED
 
-        data.submit_id = uuid.uuid4()
-        data.activity_id = applet_with_flow.activity_flows[1].items[1].activity_id
+        # Submit first activity with same submit_id
+        data.activity_id = applet_with_flow.activity_flows[1].items[0].activity_id
+        response = await client.post(self.answer_url, data=data)
+        assert response.status_code == http.HTTPStatus.CREATED
 
+        # Submit third activity to complete the flow (flow[1] has 3 activities)
+        data.activity_id = applet_with_flow.activity_flows[1].items[2].activity_id
+        data.is_flow_completed = True
+        response = await client.post(self.answer_url, data=data)
+        assert response.status_code == http.HTTPStatus.CREATED
+
+        # Now trying to submit any activity with the SAME submit_id should fail (flow already complete)
+        # Keep the same submit_id to test duplicate submission
+        data.activity_id = applet_with_flow.activity_flows[1].items[0].activity_id
         response = await client.post(self.answer_url, data=data)
         assert response.status_code == http.HTTPStatus.BAD_REQUEST
 
@@ -1137,7 +1346,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_one_user_subject: Subject,
     ):
         client.login(tom)
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
         data.allowed_ehr_ingest = True
 
         with patch("apps.answers.service.AnswerService.trigger_ehr_ingestion") as trigger_ehr_ingestion_mock:
@@ -1163,9 +1372,9 @@ class TestAnswerActivityItems(BaseTest):
         assert response.content == b"pdf body"
 
     async def test_public_answer_activity_items_create_for_respondent(
-        self, client: TestClient, public_answer_create: AppletAnswerCreate
+        self, client: TestClient, answer_create_public_applet: AppletAnswerCreate
     ):
-        response = await client.post(self.public_answer_url, data=public_answer_create)
+        response = await client.post(self.public_answer_url, data=answer_create_public_applet)
         assert response.status_code == http.HTTPStatus.CREATED
 
     async def test_answer_skippable_activity_items_create_for_respondent(
@@ -1232,7 +1441,7 @@ class TestAnswerActivityItems(BaseTest):
     ):
         client.login(tom)
 
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[0].id
         data.activity_id = applet_with_flow.activities[0].id
@@ -1257,7 +1466,7 @@ class TestAnswerActivityItems(BaseTest):
     ):
         client.login(tom)
 
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.applet_id = applet_with_flow.id
         data.flow_id = applet_with_flow.activity_flows[0].id
         data.activity_id = applet_with_flow.activities[0].id
@@ -1296,7 +1505,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_one_lucy_respondent: AppletFull,
     ):
         client.login(lucy)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.applet_id = applet_one_lucy_manager.id
         data.version = applet_one_lucy_manager.version
         data.activity_id = applet_one_lucy_manager.activities[0].id
@@ -1329,7 +1538,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         subject_service = SubjectsService(session, tom.id)
 
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
 
         client.login(sam)
         subject_service = SubjectsService(session, sam.id)
@@ -1400,7 +1609,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         subject_service = SubjectsService(session, tom.id)
 
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
 
         client.login(sam)
         subject_service = SubjectsService(session, sam.id)
@@ -1448,7 +1657,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         subject_service = SubjectsService(session, tom.id)
 
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
 
         client.login(sam)
         subject_service = SubjectsService(session, sam.id)
@@ -1493,7 +1702,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         subject_service = SubjectsService(session, tom.id)
 
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
 
         client.login(sam)
         subject_service = SubjectsService(session, sam.id)
@@ -1554,7 +1763,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         subject_service = SubjectsService(session, tom.id)
 
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
 
         client.login(sam)
         subject_service = SubjectsService(session, sam.id)
@@ -1620,7 +1829,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         subject_service = SubjectsService(session, tom.id)
 
-        data = answer_create_applet_one.copy(deep=True)
+        data = answer_create_applet_one.model_copy(deep=True)
 
         client.login(sam)
         subject_service = SubjectsService(session, sam.id)
@@ -1630,7 +1839,7 @@ class TestAnswerActivityItems(BaseTest):
                 creator_id=tom.id,
                 first_name="source",
                 last_name="subject",
-                email=EmailStr("source_subject@mindlogger.com"),
+                email="source_subject@mindlogger.com",
                 secret_user_id=f"{uuid.uuid4()}",
             )
         )
@@ -1696,7 +1905,7 @@ class TestAnswerActivityItems(BaseTest):
         applet_one_lucy_respondent: AppletFull,
     ):
         client.login(lucy)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.applet_id = applet_one_lucy_respondent.id
         data.version = applet_one_lucy_respondent.version
         data.activity_id = applet_one_lucy_respondent.activities[0].id
@@ -1949,7 +2158,7 @@ class TestAnswerActivityItems(BaseTest):
             f"{general_activity.id}_{applet_with_reviewable_activity.version}",
             f"{review_activity.id}_{applet_with_reviewable_activity.version}",
         ]
-        assert not assessment["itemsLast"] == general_activity.dict()["items"][0]
+        assert not assessment["itemsLast"] == general_activity.model_dump()["items"][0]
         assert not assessment["items"]
 
     @pytest.mark.usefixtures("assessment")
@@ -2173,7 +2382,7 @@ class TestAnswerActivityItems(BaseTest):
         assert response.json()["count"] == 0
 
         created_at = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-        data = answer_create.copy(deep=True)
+        data = answer_create.model_copy(deep=True)
         data.created_at = created_at
 
         response = await client.post(self.answer_url, data=data)
@@ -2235,8 +2444,9 @@ class TestAnswerActivityItems(BaseTest):
         tom_subject = await SubjectsService(session, tom.id).get_by_user_and_applet(tom.id, applet.id)
         assert tom_subject
 
+        # Use flow[1] which is the incomplete flow from the fixture
         identifier_url = self.flow_identifiers_url.format(
-            applet_id=applet.id, flow_id=applet_with_flow.activity_flows[0].id
+            applet_id=applet.id, flow_id=applet_with_flow.activity_flows[1].id
         )
         response = await client.get(identifier_url, dict(targetSubjectId=tom_subject.id))
 
@@ -2369,81 +2579,6 @@ class TestAnswerActivityItems(BaseTest):
         assert result["count"] == 1
         assert result["result"][0]["answerId"] == str(answer.id)
 
-    async def test_applet_completions(
-        self, client: TestClient, tom: User, answer: AnswerSchema, answer_create: AppletAnswerCreate
-    ):
-        client.login(tom)
-        answer_create.answer.local_end_date = cast(datetime.date, answer_create.answer.local_end_date)
-        answer_create.answer.local_end_time = cast(datetime.time, answer_create.answer.local_end_time)
-        response = await client.get(
-            self.applet_answers_completions_url.format(
-                applet_id=str(answer.applet_id),
-            ),
-            {"fromDate": answer_create.answer.local_end_date.isoformat(), "version": answer.version},
-        )
-
-        assert response.status_code == http.HTTPStatus.OK
-        data = response.json()["result"]
-        assert set(data.keys()) == {
-            "id",
-            "version",
-            "activities",
-            "activityFlows",
-        }
-        assert len(data["activities"]) == 1
-        activity_answer_data = data["activities"][0]
-        assert set(activity_answer_data.keys()) == {
-            "id",
-            "answerId",
-            "submitId",
-            "targetSubjectId",
-            "scheduledEventId",
-            "localEndDate",
-            "localEndTime",
-        }
-        assert activity_answer_data["answerId"] == str(answer.id)
-        assert activity_answer_data["localEndTime"] == str(answer_create.answer.local_end_time)
-
-    async def test_applets_completions(
-        self, client: TestClient, tom: User, answer: AnswerSchema, answer_create: AppletAnswerCreate
-    ):
-        client.login(tom)
-        answer_create.answer.local_end_date = cast(datetime.date, answer_create.answer.local_end_date)
-        answer_create.answer.local_end_time = cast(datetime.time, answer_create.answer.local_end_time)
-        # test completions
-        response = await client.get(
-            url=self.applets_answers_completions_url,
-            query={"fromDate": answer_create.answer.local_end_date.isoformat()},
-        )
-
-        assert response.status_code == http.HTTPStatus.OK
-        data = response.json()["result"]
-        # 2 session applets and 1 for answers
-        assert len(data) == 3
-        applet_with_answer = next(i for i in data if i["id"] == str(answer.applet_id))
-
-        assert applet_with_answer["id"] == str(answer.applet_id)
-        assert applet_with_answer["version"] == answer.version
-        assert len(applet_with_answer["activities"]) == 1
-        activity_answer_data = applet_with_answer["activities"][0]
-        assert set(activity_answer_data.keys()) == {
-            "id",
-            "answerId",
-            "submitId",
-            "targetSubjectId",
-            "scheduledEventId",
-            "localEndDate",
-            "localEndTime",
-        }
-        assert activity_answer_data["answerId"] == str(answer.id)
-        assert activity_answer_data["scheduledEventId"] == answer_create.answer.scheduled_event_id
-        assert activity_answer_data["localEndDate"] == answer_create.answer.local_end_date.isoformat()
-        assert activity_answer_data["localEndTime"] == str(answer_create.answer.local_end_time)
-        for applet_data in data:
-            if applet_data["id"] != str(answer.applet_id):
-                assert not applet_data["activities"]
-                assert not applet_data["activityFlows"]
-
     async def test_summary_restricted_for_reviewer_if_external_respondent(
         self, client: TestClient, user: User, user_reviewer_applet_one: AppletFull
     ):
@@ -2454,9 +2589,9 @@ class TestAnswerActivityItems(BaseTest):
         assert response.status_code == http.HTTPStatus.FORBIDDEN
 
     async def test_public_answer_with_zero_start_time_end_time_timestamps(
-        self, client: TestClient, public_answer_create: AppletAnswerCreate
+        self, client: TestClient, answer_create_public_applet: AppletAnswerCreate
     ):
-        create_data = public_answer_create.dict()
+        create_data = answer_create_public_applet.model_dump()
         create_data["answer"]["start_time"] = 0
         create_data["answer"]["end_time"] = 0
 
@@ -2469,8 +2604,6 @@ class TestAnswerActivityItems(BaseTest):
         data = {
             "applet_id": str(answer.applet_id),
             "activity_id": answer.activity_history_id.split("_")[0],
-            # On backend we devide on 1000
-            "created_at": answer.created_at.timestamp() * 1000,
         }
         resp = await client.post(self.check_existence_url, data=data)
         assert resp.status_code == http.HTTPStatus.OK
@@ -2478,10 +2611,7 @@ class TestAnswerActivityItems(BaseTest):
 
     @pytest.mark.parametrize(
         "column,value",
-        (
-            ("activity_id", "00000000-0000-0000-0000-000000000000_99"),
-            ("created_at", datetime.datetime.now(datetime.UTC).timestamp() * 1000),
-        ),
+        (("activity_id", "00000000-0000-0000-0000-000000000000_99"),),
     )
     async def test_check_existence_answer_does_not_exist(
         self, client: TestClient, tom: User, answer: AnswerSchema, column: str, value: str
@@ -2490,7 +2620,6 @@ class TestAnswerActivityItems(BaseTest):
         data = {
             "applet_id": str(answer.applet_id),
             "activity_id": answer.activity_history_id.split("_")[0],
-            "created_at": answer.created_at.timestamp(),
         }
         data[column] = value
         resp = await client.post(self.check_existence_url, data=data)
@@ -2504,7 +2633,6 @@ class TestAnswerActivityItems(BaseTest):
         data = {
             "applet_id": str(applet_one.id),
             "activity_id": answer.activity_history_id.split("_")[0],
-            "created_at": answer.created_at.timestamp(),
         }
         resp = await client.post(self.check_existence_url, data=data)
         assert resp.status_code == http.HTTPStatus.OK
@@ -2518,8 +2646,6 @@ class TestAnswerActivityItems(BaseTest):
         data = {
             "appletId": str(answer.applet_id),
             "activityId": answer.activity_history_id.split("_")[0],
-            # On backend we devide on 1000
-            "createdAt": answer.created_at.timestamp() * 1000,
             "submitId": str(answer.submit_id),
         }
         resp = await client.post(self.check_existence_url, data=data)
@@ -2975,7 +3101,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         url = self.flow_submission_url.format(
             applet_id=applet_with_flow.id,
-            flow_id=applet_with_flow.activity_flows[0].id,
+            flow_id=applet_with_flow.activity_flows[1].id,  # Use flow[1] which matches the fixture
             submit_id=tom_answer_activity_flow_incomplete.submit_id,
         )
         response = await client.get(url)
@@ -2985,7 +3111,8 @@ class TestAnswerActivityItems(BaseTest):
         data = data["result"]
         assert set(data.keys()) == {"flow", "submission", "summary"}
         assert data["submission"]["isCompleted"] is False
-        assert len(data["submission"]["answers"]) == len(applet_with_flow.activity_flows[0].items)
+        # Only 1 answer submitted out of 3 activities in flow[1]
+        assert len(data["submission"]["answers"]) == 1
 
     async def test_flow_submission_no_flow(
         self, client, tom: User, applet_with_flow: AppletFull, tom_answer_activity_no_flow
@@ -3111,7 +3238,7 @@ class TestAnswerActivityItems(BaseTest):
         client.login(tom)
         url = self.flow_submissions_url.format(
             applet_id=applet_with_flow.id,
-            flow_id=applet_with_flow.activity_flows[0].id,
+            flow_id=applet_with_flow.activity_flows[1].id,  # Use flow[1] which matches the fixture
         )
 
         tom_subject = await SubjectsService(session, tom.id).get_by_user_and_applet(tom.id, applet_with_flow.id)
@@ -3294,7 +3421,7 @@ class TestAnswerActivityItems(BaseTest):
         )
         assert response.status_code == 422
         data = response.json()
-        assert data["result"][0]["message"] == "field required"
+        assert data["result"][0]["message"] == "Field required"
         assert data["result"][0]["path"] == ["query", "targetSubjectId"]
 
     async def test_flow_submission_not_completed(
@@ -3995,7 +4122,7 @@ class TestAnswerActivityItems(BaseTest):
         response = await client.get(url)
 
         assert response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
-        assert response.json()["result"][0]["message"] == "field required"
+        assert response.json()["result"][0]["message"] == "Field required"
 
     async def test_validate_multiinformant_assessment_fail_source_subject_not_found(
         self, client, tom: User, applet_one: AppletFull, applet_two: AppletFull, session: AsyncSession
@@ -4693,3 +4820,365 @@ class TestAnswerActivityItems(BaseTest):
         )
 
         assert _answer["ehrDataFile"] == filename
+
+    @pytest.mark.parametrize("filter_by_version", [False, True])
+    @pytest.mark.asyncio
+    async def test_applets_completions_empty_version_map(
+        self,
+        client: TestClient,
+        olive: User,
+        filter_by_version: bool,
+    ):
+        """
+        Use Olive with no assignments and expect an empty completions list.
+        """
+        client.login(olive)
+        response = await client.get(
+            url=self.applets_answers_completions_url,
+            query={"fromDate": "2023-01-01", "filter_by_version": filter_by_version},
+        )
+        assert response.status_code == http.HTTPStatus.OK
+        assert response.json()["result"] == []
+
+    @pytest.mark.asyncio
+    async def test_applet_completions_invalid_applet_id(
+        self,
+        client: TestClient,
+        olive: User,
+    ):
+        """Check that requesting a bad applet ID returns NOT_FOUND."""
+        client.login(olive)
+        temporary_applet_id = str(uuid.uuid4())
+        response = await client.get(
+            self.applet_answers_completions_url.format(applet_id=temporary_applet_id),
+            query={"fromDate": "2023-01-01", "version": "1.0.0"},
+        )
+        assert response.status_code == http.HTTPStatus.NOT_FOUND
+
+    @pytest.mark.parametrize("use_version", [False, True])
+    @pytest.mark.parametrize("include_in_progress", [False, True])
+    async def test_applet_completions(
+        self,
+        client: TestClient,
+        olive: User,
+        olive_answer_and_create: tuple[AnswerSchema, AppletAnswerCreate],
+        use_version: bool,
+        include_in_progress: bool,
+    ):
+        """Validate per‑applet completions for Olive."""
+        olive_answer, olive_answer_create = olive_answer_and_create
+        client.login(olive)
+
+        # Ensure date/time fields are cast correctly (mirrors original test)
+        olive_answer_create.answer.local_end_date = cast(datetime.date, olive_answer_create.answer.local_end_date)
+        olive_answer_create.answer.local_end_time = cast(datetime.time, olive_answer_create.answer.local_end_time)
+
+        params = {"fromDate": olive_answer_create.answer.local_end_date.isoformat()}
+        if use_version:
+            params["version"] = olive_answer.version
+        if include_in_progress:
+            params["includeInProgress"] = "true"
+
+        response = await client.get(
+            self.applet_answers_completions_url.format(applet_id=str(olive_answer.applet_id)),
+            params,
+        )
+        assert response.status_code == http.HTTPStatus.OK
+        data = response.json()["result"]
+        assert set(data.keys()) == {"id", "version", "activities", "activityFlows"}
+        assert len(data["activities"]) == 1
+        activity = data["activities"][0]
+        assert set(activity.keys()) == {
+            "id",
+            "answerId",
+            "submitId",
+            "version",
+            "targetSubjectId",
+            "scheduledEventId",
+            "localEndDate",
+            "localEndTime",
+            "startTime",
+            "endTime",
+            "isFlowCompleted",
+            "activityFlowOrder",
+        }
+        assert activity["answerId"] == str(olive_answer.id)
+        assert activity["version"] == olive_answer.version
+        assert activity["scheduledEventId"] == olive_answer_create.answer.scheduled_event_id
+        assert activity["localEndDate"] == olive_answer_create.answer.local_end_date.isoformat()
+        assert activity["localEndTime"] == str(olive_answer_create.answer.local_end_time)
+        assert activity["isFlowCompleted"] is None
+        assert activity["activityFlowOrder"] is None
+
+    @pytest.mark.parametrize("use_version", [False, True])
+    @pytest.mark.parametrize("include_in_progress", [False, True])
+    async def test_applet_completions_with_flow(
+        self,
+        client: TestClient,
+        olive: User,
+        applet_with_flow: AppletFull,
+        olive_assigned_applet_with_flow_three_answers: tuple,
+        use_version: bool,
+        include_in_progress: bool,
+    ):
+        """
+        Validate per-applet completions for Olive with flow answers.
+
+        - Completed flows are always returned
+        - In-progress flows are only returned when includeInProgress=true
+        - Standalone activities are always returned
+        """
+        (
+            completed_flow_answer,
+            completed_flow_answer_create,
+            in_progress_flow_answer,
+            in_progress_flow_answer_create,
+            standalone_answer,
+            standalone_answer_create,
+        ) = olive_assigned_applet_with_flow_three_answers
+
+        client.login(olive)
+
+        params: dict = {"fromDate": completed_flow_answer_create.answer.local_end_date.isoformat()}
+        if use_version:
+            params["version"] = applet_with_flow.version
+        if include_in_progress:
+            params["includeInProgress"] = "true"
+
+        response = await client.get(
+            self.applet_answers_completions_url.format(applet_id=str(applet_with_flow.id)),
+            params,
+        )
+        assert response.status_code == http.HTTPStatus.OK
+        data = response.json()["result"]
+
+        # Flow answers depend on include_in_progress
+        if include_in_progress:
+            assert len(data["activityFlows"]) == 2
+            assert {activity["answerId"] for activity in data["activityFlows"]} == {
+                str(completed_flow_answer.id),
+                str(in_progress_flow_answer.id),
+            }
+        else:
+            assert len(data["activityFlows"]) == 1
+            assert data["activityFlows"][0]["answerId"] == str(completed_flow_answer.id)
+        for activity in data["activityFlows"]:
+            if activity["answerId"] == str(completed_flow_answer.id):
+                assert activity["isFlowCompleted"] is True
+                assert activity["activityFlowOrder"] == 1
+            elif activity["answerId"] == str(in_progress_flow_answer.id):
+                assert activity["isFlowCompleted"] is False
+                assert activity["activityFlowOrder"] == 1
+
+        # Standalone activity should always be returned
+        assert len(data["activities"]) == 1
+        activity = data["activities"][0]
+        assert activity["answerId"] == str(standalone_answer.id)
+        assert activity["isFlowCompleted"] is None
+        assert activity["activityFlowOrder"] is None
+
+    @pytest.mark.parametrize("filter_by_version", [False, True])
+    @pytest.mark.parametrize("include_in_progress", [False, True])
+    async def test_applets_completions(
+        self,
+        client: TestClient,
+        olive: User,
+        olive_assigned_three_applets_one_answer: tuple[AnswerSchema, AppletAnswerCreate],
+        filter_by_version: bool,
+        include_in_progress: bool,
+    ):
+        """
+        Aggregate completions for Olive across three applets: one with an answer and two without.
+        """
+        olive_answer, olive_answer_create = olive_assigned_three_applets_one_answer
+        client.login(olive)
+
+        olive_answer_create.answer.local_end_date = cast(datetime.date, olive_answer_create.answer.local_end_date)
+        olive_answer_create.answer.local_end_time = cast(datetime.time, olive_answer_create.answer.local_end_time)
+
+        query_params = {"fromDate": olive_answer_create.answer.local_end_date.isoformat()}
+        if filter_by_version:
+            query_params["filter_by_version"] = "true"
+        if include_in_progress:
+            query_params["includeInProgress"] = "true"
+
+        response = await client.get(
+            url=self.applets_answers_completions_url,
+            query=query_params,
+        )
+        assert response.status_code == http.HTTPStatus.OK
+        data = response.json()["result"]
+
+        # Still expecting the same 3 applets in the response structure
+        # This test setup seeds three applets in total:
+        # - One applet has a submitted answer and is expected to return non-empty
+        #   'activities' and 'activityFlows' in the completions response.
+        # - The other two applets are included in the test data but have no answers,
+        #   so their 'activities' and 'activityFlows' should be empty.
+        assert len(data) == 3
+        applet_with_answer = next(i for i in data if i["id"] == str(olive_answer.applet_id))
+        assert applet_with_answer["version"] == (olive_answer.version if filter_by_version else None)
+        assert len(applet_with_answer["activities"]) == 1
+
+        activity_data = applet_with_answer["activities"][0]
+        assert set(activity_data.keys()) == {
+            "id",
+            "answerId",
+            "submitId",
+            "version",
+            "targetSubjectId",
+            "scheduledEventId",
+            "localEndDate",
+            "localEndTime",
+            "startTime",
+            "endTime",
+            "isFlowCompleted",
+            "activityFlowOrder",
+        }
+        assert activity_data["answerId"] == str(olive_answer.id)
+        assert activity_data["version"] == olive_answer.version
+        assert activity_data["scheduledEventId"] == olive_answer_create.answer.scheduled_event_id
+        assert activity_data["localEndDate"] == olive_answer_create.answer.local_end_date.isoformat()
+        assert activity_data["localEndTime"] == str(olive_answer_create.answer.local_end_time)
+        assert activity_data["isFlowCompleted"] is None
+        assert activity_data["activityFlowOrder"] is None
+
+        for applet_data in data:
+            if applet_data["id"] != str(olive_answer.applet_id):
+                assert not applet_data["activities"]
+                assert not applet_data["activityFlows"]
+
+    @pytest.mark.parametrize("filter_by_version", [False, True])
+    @pytest.mark.parametrize("include_in_progress", [False, True])
+    async def test_applets_completions_with_flow(
+        self,
+        client: TestClient,
+        olive: User,
+        applet_with_flow: AppletFull,
+        olive_assigned_applet_with_flow_three_answers: tuple,
+        filter_by_version: bool,
+        include_in_progress: bool,
+    ):
+        """
+        Aggregate completions for Olive with flow answers.
+
+        - Completed flows are always returned
+        - In-progress flows are only returned when includeInProgress=true
+        - Standalone activities are always returned
+        """
+        (
+            completed_flow_answer,
+            completed_flow_answer_create,
+            in_progress_flow_answer,
+            in_progress_flow_answer_create,
+            standalone_answer,
+            standalone_answer_create,
+        ) = olive_assigned_applet_with_flow_three_answers
+
+        client.login(olive)
+
+        query_params: dict = {"fromDate": completed_flow_answer_create.answer.local_end_date.isoformat()}
+        if filter_by_version:
+            query_params["filterByVersion"] = "true"
+        if include_in_progress:
+            query_params["includeInProgress"] = "true"
+
+        response = await client.get(
+            url=self.applets_answers_completions_url,
+            query=query_params,
+        )
+        assert response.status_code == http.HTTPStatus.OK
+        data = response.json()["result"]
+
+        # Find the applet_with_flow in results
+        assert len(data) == 1
+        applet_data = next(i for i in data if i["id"] == str(completed_flow_answer.applet_id))
+        assert applet_data is not None
+
+        # Flow answers depend on include_in_progress
+        if include_in_progress:
+            assert len(applet_data["activityFlows"]) == 2
+            assert {activity["answerId"] for activity in applet_data["activityFlows"]} == {
+                str(completed_flow_answer.id),
+                str(in_progress_flow_answer.id),
+            }
+        else:
+            assert len(applet_data["activityFlows"]) == 1
+            assert applet_data["activityFlows"][0]["answerId"] == str(completed_flow_answer.id)
+        for activity in applet_data["activityFlows"]:
+            if activity["answerId"] == str(completed_flow_answer.id):
+                assert activity["isFlowCompleted"] is True
+                assert activity["activityFlowOrder"] == 1
+            elif activity["answerId"] == str(in_progress_flow_answer.id):
+                assert activity["isFlowCompleted"] is False
+                assert activity["activityFlowOrder"] == 1
+
+        # Standalone activity should always be returned
+        assert len(applet_data["activities"]) == 1
+        activity = applet_data["activities"][0]
+        assert activity["answerId"] == str(standalone_answer.id)
+        assert activity["isFlowCompleted"] is None
+        assert activity["activityFlowOrder"] is None
+
+    @pytest.mark.asyncio
+    async def test_multiple_applets_with_different_versions(
+        self,
+        client: TestClient,
+        session: AsyncSession,
+        olive: User,
+        olive_assigned_two_applets_different_versions: list[AppletFull],
+    ) -> None:
+        """
+        Ensure Olive can query multiple applets with different versions.
+        """
+        client.login(olive)
+        start_date = "2000-01-01"
+
+        # Fetch all applets for Olive (filter_by_version=True)
+        response_all_applets = await client.get(
+            self.applets_answers_completions_url,
+            query={"fromDate": start_date, "filter_by_version": True},
+        )
+        assert response_all_applets.status_code == http.HTTPStatus.OK
+        applets_data = response_all_applets.json().get("result", [])
+        assert len(applets_data) >= 2, "Olive must be assigned to at least two applets"
+
+        applet_one = applets_data[0]
+        applet_two = applets_data[1]
+
+        # If versions are the same, update one of them
+        if applet_one["version"] == applet_two["version"]:
+            applet_to_update = await session.get(AppletSchema, uuid.UUID(applet_two["id"]))
+            applet_to_update.version = f"{applet_to_update.version}-test"
+            session.add(applet_to_update)
+            await session.commit()
+            await session.refresh(applet_to_update)
+
+            # Re-fetch completions to get updated version numbers
+            response_updated_applets = await client.get(
+                self.applets_answers_completions_url,
+                query={"fromDate": start_date, "filter_by_version": True},
+            )
+            assert response_updated_applets.status_code == http.HTTPStatus.OK
+            updated_applets_data = response_updated_applets.json().get("result", [])
+            applet_versions = {
+                a["id"]: a["version"] for a in updated_applets_data if a["id"] in {applet_one["id"], applet_two["id"]}
+            }
+            assert applet_versions[applet_one["id"]] != applet_versions[applet_two["id"]]
+            applet_one["version"] = applet_versions[applet_one["id"]]
+            applet_two["version"] = applet_versions[applet_two["id"]]
+        else:
+            assert applet_one["version"] != applet_two["version"]
+
+        # Check each per‑applet response
+        for applet in [applet_one, applet_two]:
+            response_single_applet = await client.get(
+                self.applet_answers_completions_url.format(applet_id=applet["id"]),
+                query={"fromDate": start_date, "version": applet["version"]},
+            )
+            assert response_single_applet.status_code == http.HTTPStatus.OK
+            single_applet_data = response_single_applet.json()["result"]
+            assert isinstance(single_applet_data, dict)
+            assert "activities" in single_applet_data and "activityFlows" in single_applet_data
+            assert single_applet_data["id"] == applet["id"]
+            assert single_applet_data["version"] == applet["version"]

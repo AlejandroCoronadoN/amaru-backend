@@ -15,8 +15,6 @@ from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from structlog.types import EventDict, Processor
 
-from config import settings
-
 
 def rename_event_key(_, __, event_dict: EventDict) -> EventDict:
     """
@@ -41,7 +39,6 @@ def drop_color_message_key(_, __, event_dict: EventDict) -> EventDict:
 def tracer_injection(_, __, event_dict: EventDict) -> EventDict:
     """
     Inject Datadog trace info into the event dict.
-    DEPRECATED, this is done with ddtrace.patch
     """
     # get correlation ids from current tracer context
     span = tracer.current_span()
@@ -72,6 +69,13 @@ def setup_structured_logging(json_logs: bool = False, log_level: str = "INFO"):
         # Console renderer does not like this, and it doesn't seem to affect JSON logs
         # structlog.processors.dict_tracebacks,
         structlog.processors.StackInfoRenderer(),
+        structlog.processors.CallsiteParameterAdder(
+            [
+                structlog.processors.CallsiteParameter.PATHNAME,
+                structlog.processors.CallsiteParameter.LINENO,
+                structlog.processors.CallsiteParameter.FUNC_NAME,
+            ]
+        ),
     ]
 
     if json_logs:
@@ -154,9 +158,6 @@ class StructuredLoggingMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        if settings.env == "testing":
-            return await call_next(request)
-
         structlog.contextvars.clear_contextvars()
         # These context vars will be added to all log entries emitted during the request
         request_id = correlation_id.get()
@@ -186,10 +187,9 @@ class StructuredLoggingMiddleware(BaseHTTPMiddleware):
 
         try:
             response = await call_next(request)
-        except Exception as e:
-            structlog.stdlib.get_logger("api.error").exception("Uncaught exception")
-            # Re-raise to let FastAPI/Starlette do its thing with exceptions in other middlewares
-            raise e
+        except Exception:
+            structlog.stdlib.get_logger("api.error").exception("Unhandled exception")
+
         finally:
             access_logger = structlog.stdlib.get_logger("api.access")
             process_time = time.perf_counter_ns() - start_time

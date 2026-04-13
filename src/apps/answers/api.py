@@ -10,12 +10,12 @@ from typing import Annotated
 from fastapi import Body, Depends, Header, Query
 from fastapi import Response as FastAPIResponse
 from fastapi.responses import Response as FastApiResponse
-from pydantic import parse_obj_as
 
 from apps.activities.services import ActivityHistoryService
 from apps.answers.deps.preprocess_arbitrary import get_answer_session, get_arbitraries_map
 from apps.answers.domain import (
     ActivitySubmissionResponse,
+    AnswerEHRFull,
     AnswerExistenceResponse,
     AnswerExport,
     AnswerNote,
@@ -41,7 +41,6 @@ from apps.answers.domain import (
     ReviewsCount,
 )
 from apps.answers.domain.answers import (
-    AnswerEHRFull,
     MultiinformantAssessmentValidationResponse,
     PublicSubmissionsResponse,
 )
@@ -67,7 +66,7 @@ from apps.integrations.prolific.domain import ProlificUserInfo
 from apps.schedule.crud.user_device_events_history import UserDeviceEventsHistoryCRUD
 from apps.schedule.service.schedule_history import ScheduleHistoryService
 from apps.shared.deps import get_client_ip, get_i18n
-from apps.shared.domain import Response, ResponseMulti
+from apps.shared.domain import Response, ResponseMulti, TruncatedDate, parse_obj_as
 from apps.shared.exception import AccessDeniedError, NotFoundError, ValidationError
 from apps.shared.locale import I18N
 from apps.shared.query_params import BaseQueryParams, QueryParams, parse_query_params
@@ -78,6 +77,7 @@ from apps.users.services.prolific_user import ProlificUserService
 from apps.workspaces.domain.constants import Role
 from apps.workspaces.service.check_access import CheckAccessService
 from apps.workspaces.service.workspace import WorkspaceService
+from config import Settings, get_settings
 from infrastructure.database import atomic, session_manager
 from infrastructure.database.deps import get_session
 from infrastructure.http import get_tz_utc_offset
@@ -182,11 +182,11 @@ async def review_activity_list(
 ) -> ResponseMulti[PublicReviewActivity]:
     filters = ReviewAppletItemFilter(**query_params.filters)
     await AppletService(session, user.id).exist_by_id(applet_id)
-    await CheckAccessService(session, user.id).check_answer_access(applet_id, **filters.dict())
+    await CheckAccessService(session, user.id).check_answer_access(applet_id, **filters.model_dump())
     activities = await AnswerService(session, user.id, answer_session).get_review_activities(applet_id, filters)
 
     return ResponseMulti(
-        result=[PublicReviewActivity.from_orm(activity) for activity in activities],
+        result=[PublicReviewActivity.model_validate(activity) for activity in activities],
         count=len(activities),
     )
 
@@ -271,7 +271,7 @@ async def applet_activity_answers_list(
     result = []
     for answer in answers:
         review_count = answer_reviews.get(answer.answer_id, ReviewsCount())
-        result.append(parse_obj_as(AppletActivityAnswerPublic, {**answer.dict(), "review_count": review_count}))
+        result.append(parse_obj_as(AppletActivityAnswerPublic, {**answer.model_dump(), "review_count": review_count}))
     return ResponseMulti(result=result, count=len(answers))
 
 
@@ -361,7 +361,7 @@ async def applet_submit_date_list(
 ) -> Response[PublicAnswerDates]:
     filters = AppletSubmitDateFilter(**query_params.filters)
     await AppletService(session, user.id).exist_by_id(applet_id)
-    await CheckAccessService(session, user.id).check_answer_access(applet_id, **filters.dict())
+    await CheckAccessService(session, user.id).check_answer_access(applet_id, **filters.model_dump())
     dates = await AnswerService(session, user.id, answer_session).get_applet_submit_dates(
         applet_id, AppletSubmitDateFilter(**query_params.filters)
     )
@@ -381,7 +381,7 @@ async def applet_activity_answer_retrieve(
     submission = await AnswerService(session, user.id, answer_session).get_activity_answer(
         applet_id, activity_id, answer_id
     )
-    result = ActivitySubmissionResponse.from_orm(submission)
+    result = ActivitySubmissionResponse.model_validate(submission)
     return Response(result=result)
 
 
@@ -398,7 +398,7 @@ async def applet_flow_answer_retrieve(
     submission = await AnswerService(session, user.id, answer_session).get_flow_submission(
         applet_id, flow_id, submit_id
     )
-    result = FlowSubmissionResponse.from_orm(submission)
+    result = FlowSubmissionResponse.model_validate(submission)
     return Response(result=result)
 
 
@@ -413,7 +413,7 @@ async def applet_answer_reviews_retrieve(
     await CheckAccessService(session, user.id).check_answer_review_access(applet_id)
     reviews = await AnswerService(session, user.id, answer_session).get_reviews_by_answer_id(applet_id, answer_id)
     return ResponseMulti(
-        result=[AnswerReviewPublic.from_orm(review) for review in reviews],
+        result=[AnswerReviewPublic.model_validate(review) for review in reviews],
         count=len(reviews),
     )
 
@@ -474,7 +474,7 @@ async def applet_activity_assessment_retrieve(
     await CheckAccessService(session, user.id).check_answer_review_access(applet_id)
     answer = await AnswerService(session, user.id, answer_session).get_assessment_by_answer_id(applet_id, answer_id)
     return Response(
-        result=AssessmentAnswerPublic.from_orm(answer),
+        result=AssessmentAnswerPublic.model_validate(answer),
     )
 
 
@@ -491,7 +491,7 @@ async def applet_submission_assessment_retrieve(
     if not answer:
         raise NotFoundError()
     return Response(
-        result=AssessmentAnswerPublic.from_orm(answer),
+        result=AssessmentAnswerPublic.model_validate(answer),
     )
 
 
@@ -505,7 +505,7 @@ async def applet_activity_identifiers_retrieve(
 ) -> ResponseMulti[Identifier]:
     filters = IdentifiersQueryParams(**query_params.filters)
     await AppletService(session, user.id).exist_by_id(applet_id)
-    await CheckAccessService(session, user.id).check_answer_access(applet_id, **filters.dict())
+    await CheckAccessService(session, user.id).check_answer_access(applet_id, **filters.model_dump())
     identifiers = await AnswerService(session, user.id, answer_session).get_activity_identifiers(activity_id, filters)
     return ResponseMulti(result=identifiers, count=len(identifiers))
 
@@ -617,7 +617,7 @@ async def submission_note_list(
         submission_id, flow_id, query_params.page, query_params.limit
     )
     return ResponseMulti(
-        result=[AnswerNoteDetailPublic.from_orm(note) for note in notes],
+        result=[AnswerNoteDetailPublic.model_validate(note) for note in notes],
         count=count,
     )
 
@@ -696,7 +696,7 @@ async def answer_note_list(
     )
     count = await AnswerService(session, user.id, answer_session).get_notes_count(answer_id, activity_id)
     return ResponseMulti(
-        result=[AnswerNoteDetailPublic.from_orm(note) for note in notes],
+        result=[AnswerNoteDetailPublic.model_validate(note) for note in notes],
         count=count,
     )
 
@@ -764,15 +764,16 @@ async def applet_answers_export(
         activities = await ActivityHistoryService(session, applet.id, applet.version).get_full()
         data.activities = activities
     return PublicAnswerExportResponse(
-        result=PublicAnswerExport.from_orm(data).translate(i18n),
+        result=PublicAnswerExport.model_validate(data).translate(i18n),
         count=total_answers,
     )
 
 
 async def applet_completed_entities(
     applet_id: uuid.UUID,
-    version: str,
-    from_date: datetime.date = Query(..., alias="fromDate"),
+    from_date: TruncatedDate = Query(..., alias="fromDate"),
+    version: str | None = None,
+    include_in_progress: bool = Query(False, alias="includeInProgress"),
     user: User = Depends(get_current_user),
     session=Depends(get_session),
     answer_session=Depends(get_answer_session),
@@ -780,7 +781,7 @@ async def applet_completed_entities(
     await AppletService(session, user.id).exist_by_id(applet_id)
     await CheckAccessService(session, user.id).check_answer_create_access(applet_id)
     data = await AnswerService(session, user.id, answer_session).get_completed_answers_data(
-        applet_id, version, from_date
+        applet_id, version, from_date, include_in_progress=include_in_progress
     )
 
     return Response(result=data)
@@ -790,8 +791,9 @@ async def _get_arbitrary_answer(
     session,
     from_date: datetime.date,
     arb_uri: str,
-    applets_version_map: dict[uuid.UUID, str],
+    applets_version_map: dict[uuid.UUID, str | None],
     user_id: uuid.UUID | None = None,
+    include_in_progress: bool = False,
 ) -> list[AppletCompletedEntities]:
     arb_session_maker = session_manager.get_session(arb_uri)
     async with arb_session_maker() as arb_session:
@@ -799,13 +801,15 @@ async def _get_arbitrary_answer(
             session,
             user_id=user_id,
             arbitrary_session=arb_session,
-        ).get_completed_answers_data_list(applets_version_map, from_date)
+        ).get_completed_answers_data_list(applets_version_map, from_date, include_in_progress=include_in_progress)
 
     return data
 
 
 async def applets_completed_entities(
-    from_date: datetime.date = Query(..., alias="fromDate"),
+    from_date: TruncatedDate = Query(..., alias="fromDate"),
+    filter_by_version: bool = Query(False),
+    include_in_progress: bool = Query(False, alias="includeInProgress"),
     user: User = Depends(get_current_user),
     session=Depends(get_session),
 ) -> ResponseMulti[AppletCompletedEntities]:
@@ -822,7 +826,7 @@ async def applets_completed_entities(
         exclude_without_encryption=True,
     )
 
-    applets_version_map: dict[uuid.UUID, str] = dict()
+    applets_version_map: dict[uuid.UUID, str | None] = dict()
     for applet in applets:
         applets_version_map[applet.id] = applet.version
     applet_ids: list[uuid.UUID] = list(applets_version_map.keys())
@@ -831,7 +835,7 @@ async def applets_completed_entities(
 
     data_future_list = []
     for arb_uri, arb_applet_ids in arb_uri_applet_ids_map.items():
-        applets_version_arb_map: dict[uuid.UUID, str] = dict()
+        applets_version_arb_map: dict[uuid.UUID, str | None] = dict()
         for applet_id in arb_applet_ids:
             applets_version_arb_map[applet_id] = applets_version_map[applet_id]
 
@@ -842,10 +846,14 @@ async def applets_completed_entities(
                 arb_uri,
                 applets_version_arb_map,
                 user_id=user.id,
+                include_in_progress=include_in_progress,
             )
         else:
             data = AnswerService(session, user_id=user.id).get_completed_answers_data_list(
-                applets_version_arb_map, from_date
+                applets_version_map=applets_version_arb_map,
+                from_date=from_date,
+                filter_by_version=filter_by_version,
+                include_in_progress=include_in_progress,
             )
         data_future_list.append(data)
 
@@ -870,12 +878,12 @@ async def answers_existence_check(
     await AppletService(session, user.id).exist_by_id(schema.applet_id)
     await CheckAccessService(session, user.id).check_answer_check_access(schema.applet_id)
     is_exist = await AnswerService(session, user.id, answer_session).is_answers_uploaded(
-        schema.applet_id, schema.activity_id, schema.created_at, schema.submit_id
+        schema.applet_id, schema.activity_id, schema.submit_id, schema.created_at
     )
 
     logger.info(
         f"check-existence: applet_id={schema.applet_id}, activity_id={schema.activity_id}, user_id={user.id}, "
-        f"created_at={schema.created_at}, exists={is_exist}, ip={client_ip}"
+        f"submit_id={schema.submit_id}, created_at={schema.created_at}, exists={is_exist}, ip={client_ip}"
     )
 
     return Response[AnswerExistenceResponse](result=AnswerExistenceResponse(exists=is_exist))
@@ -894,7 +902,7 @@ async def applet_submission_reviews_retrieve(
         applet_id, submission_id
     )
     return ResponseMulti(
-        result=[AnswerReviewPublic.from_orm(review) for review in reviews],
+        result=[AnswerReviewPublic.model_validate(review) for review in reviews],
         count=len(reviews),
     )
 
@@ -953,6 +961,7 @@ async def applet_ehr_answers_export(
     session=Depends(get_session),
     answer_session=Depends(get_answer_session),
     query_params: QueryParams = Depends(parse_query_params(AnswerEHRExportFilters)),
+    app_settings: Settings = Depends(get_settings),
 ) -> FastAPIResponse:
     await AppletService(session, user.id).exist_by_id(applet_id)
     await CheckAccessService(session, user.id).check_answers_export_access(applet_id)
@@ -964,10 +973,11 @@ async def applet_ehr_answers_export(
     if len(ehr_answers) == 0:
         return FastAPIResponse(status_code=http.HTTPStatus.NO_CONTENT)
 
-    ehr_storage = await create_ehr_storage(session=session, applet_id=applet_id)
+    ehr_storage = await create_ehr_storage(session=session, applet_id=applet_id, app_settings=app_settings)
     zip_buffer = io.BytesIO()
     try:
         with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
+            ehr_answer: AnswerEHRFull
             for ehr_answer in ehr_answers:
                 data = EHRData(
                     target_subject_id=ehr_answer.target_subject_id,
@@ -977,9 +987,12 @@ async def applet_ehr_answers_export(
                     user_id=user.id,
                 )
                 ehr_zip_buffer = io.BytesIO()
+
                 try:
                     ehr_zip_filename = ehr_storage.download_ehr_zip(
-                        storage_path=ehr_answer.ehr_storage_uri, data=data, file_buffer=ehr_zip_buffer
+                        storage_path=ehr_answer.ehr_storage_uri,  # type: ignore
+                        data=data,
+                        file_buffer=ehr_zip_buffer,
                     )
 
                     zip_file.writestr(ehr_zip_filename, ehr_zip_buffer.getvalue())

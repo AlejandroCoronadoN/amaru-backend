@@ -1,18 +1,18 @@
 import asyncio
 import datetime
 import uuid
+from collections import defaultdict
+from itertools import chain
 from typing import Collection
 
-from pydantic import parse_obj_as
 from sqlalchemy import Text, and_, case, column, delete, func, null, or_, select, text, update
 from sqlalchemy.dialects.postgresql import UUID, insert
 from sqlalchemy.orm import InstrumentedAttribute, Query, aliased, contains_eager
 from sqlalchemy.sql import Values
-from sqlalchemy.sql.elements import BooleanClauseList
 
 from apps.activities.db.schemas import ActivityHistorySchema, ActivityItemHistorySchema
 from apps.activities.domain.activity_full import ActivityItemHistoryFull
-from apps.activity_flows.db.schemas import ActivityFlowHistoriesSchema
+from apps.activity_flows.db.schemas import ActivityFlowHistoriesSchema, ActivityFlowItemHistorySchema
 from apps.answers.db.schemas import AnswerEHRSchema, AnswerItemSchema, AnswerSchema
 from apps.answers.domain import (
     Answer,
@@ -32,9 +32,11 @@ from apps.answers.errors import AnswerNotFoundError
 from apps.answers.filters import AppletSubmitDateFilter
 from apps.applets.db.schemas import AppletHistorySchema
 from apps.applets.domain.applet_history import Version
+from apps.shared.domain import parse_obj_as
 from apps.shared.filtering import Comparisons, FilterField, Filtering
 from apps.shared.paging import paging
 from infrastructure.database.crud import BaseCRUD
+from infrastructure.database.mixins import HistoryAware
 
 
 class _AnswersExportFilter(Filtering):
@@ -167,6 +169,7 @@ class AnswersCRUD(BaseCRUD[AnswerSchema]):
             select(
                 AnswerSchema.submit_id,
                 AnswerSchema.flow_history_id,
+                AnswerSchema.submit_id,
                 AnswerSchema.applet_id,
                 AnswerSchema.version,
                 created_at.label("created_at"),
@@ -513,24 +516,28 @@ class AnswersCRUD(BaseCRUD[AnswerSchema]):
         db_result = await self._execute(query)
         return db_result.scalars().all()
 
-    async def get_by_applet_activity_created_at(
+    async def get_by_applet_activity_submit_or_user_id(
         self,
         applet_id: uuid.UUID,
         activity_id: str,
-        created_at: int,
         user_id: uuid.UUID | None = None,
         submit_id: uuid.UUID | None = None,
+        created_at: int | None = None,
     ) -> list[AnswerSchema]:
-        # TODO: investigate this later
-        created_time = datetime.datetime.fromtimestamp(created_at)
+        # created_at is used to distinguish between duplicate activities in flows
         query: Query = select(AnswerSchema)
         query = query.where(AnswerSchema.applet_id == applet_id)
-        query = query.where(AnswerSchema.created_at == created_time)
         query = query.filter(AnswerSchema.activity_history_id.startswith(activity_id))
         if submit_id:
             query = query.where(AnswerSchema.submit_id == submit_id)
         if user_id:
             query = query.where(AnswerSchema.respondent_id == user_id)
+        if created_at is not None:
+            # Convert Unix timestamp (milliseconds) to datetime for comparison
+            created_at_datetime = datetime.datetime.fromtimestamp(
+                created_at / 1000.0, tz=datetime.timezone.utc
+            ).replace(tzinfo=None)
+            query = query.where(AnswerSchema.created_at == created_at_datetime)
 
         db_result = await self._execute(query)
         return db_result.scalars().all()
@@ -579,61 +586,87 @@ class AnswersCRUD(BaseCRUD[AnswerSchema]):
     async def get_completed_answers_data(
         self,
         applet_id: uuid.UUID,
-        version: str,
+        version: str | None,
         respondent_id: uuid.UUID,
         from_date: datetime.date,
+        include_in_progress: bool = False,
     ) -> AppletCompletedEntities:
-        is_completed = or_(
-            AnswerSchema.is_flow_completed,
-            AnswerSchema.flow_history_id.is_(None),
-        )
+        extra_filters = []
 
-        query: Query = (
+        # When include_in_progress is False, only return completed flows and standalone activities
+        # When True, also return in-progress flow activities
+        if not include_in_progress:
+            is_completed = or_(
+                AnswerSchema.is_flow_completed,
+                AnswerSchema.flow_history_id.is_(None),
+            )
+            extra_filters.append(is_completed)
+
+        # When version is given, only return flows and activities with the given version
+        if version:
+            extra_filters.append(AnswerSchema.version == version)
+
+        # Shared SELECT, JOIN, WHERE clauses
+        base_query: Query = (
             select(
                 AnswerSchema.id.label("answer_id"),
                 AnswerSchema.submit_id,
+                AnswerSchema.version,
                 AnswerSchema.activity_history_id,
                 AnswerSchema.flow_history_id,
                 AnswerSchema.target_subject_id,
+                AnswerSchema.is_flow_completed,
                 AnswerItemSchema.scheduled_event_id,
                 AnswerItemSchema.local_end_date,
                 AnswerItemSchema.local_end_time,
+                AnswerItemSchema.start_datetime.label("start_time"),
+                AnswerItemSchema.end_datetime.label("end_time"),
             )
             .join(AnswerItemSchema, AnswerItemSchema.answer_id == AnswerSchema.id)
             .where(
                 AnswerSchema.applet_id == applet_id,
-                AnswerSchema.version == version,
                 AnswerSchema.respondent_id == respondent_id,
                 AnswerItemSchema.local_end_date >= from_date,
-                is_completed,
-            )
-            .order_by(
-                AnswerSchema.activity_history_id,
-                AnswerSchema.flow_history_id,
-                AnswerSchema.target_subject_id,
-                AnswerItemSchema.scheduled_event_id,
-                AnswerItemSchema.local_end_date.desc(),
-                AnswerItemSchema.local_end_time.desc(),
-            )
-            .distinct(
-                AnswerSchema.activity_history_id,
-                AnswerSchema.flow_history_id,
-                AnswerSchema.target_subject_id,
-                AnswerItemSchema.scheduled_event_id,
+                *extra_filters,
             )
         )
 
-        db_result = await self._execute(query)
-        data = db_result.mappings().all()
+        # Shared DISTINCT ON columns
+        distinct_on = [
+            AnswerSchema.activity_history_id,
+            AnswerSchema.flow_history_id,
+            AnswerSchema.target_subject_id,
+            AnswerItemSchema.scheduled_event_id,
+        ]
 
-        activities = []
-        flows = []
-        for row in data:
-            if row.flow_history_id:
-                flows.append(CompletedEntity(**row, id=row.flow_history_id))
-            else:
-                activities.append(CompletedEntity(**row, id=row.activity_history_id))
+        # Shared ORDER BY columns
+        order_by = [
+            AnswerItemSchema.local_end_date.desc(),
+            AnswerItemSchema.local_end_time.desc(),
+        ]
 
+        # Query for activities
+        activity_query = (
+            base_query.where(AnswerSchema.flow_history_id.is_(None))
+            .distinct(*distinct_on)
+            .order_by(*distinct_on, *order_by)
+        )
+        activity_result = await self._execute(activity_query)
+        activities = [CompletedEntity(**row, id=row.activity_history_id) for row in activity_result.mappings()]
+
+        # Query for flows
+        if include_in_progress:
+            # for in-progress flows, fetch all submissions to be filtered by AnswerService._filter_activity_flows
+            distinct_on.append(AnswerSchema.submit_id)
+        flow_query = (
+            base_query.where(AnswerSchema.flow_history_id.is_not(None))
+            .distinct(*distinct_on)
+            .order_by(*distinct_on, *order_by)
+        )
+        flow_result = await self._execute(flow_query)
+        flows = [CompletedEntity(**row, id=row.flow_history_id) for row in flow_result.mappings()]
+
+        # Return completed entities
         return AppletCompletedEntities(
             id=applet_id,
             version=version,
@@ -643,89 +676,239 @@ class AnswersCRUD(BaseCRUD[AnswerSchema]):
 
     async def get_completed_answers_data_list(
         self,
-        applets_version_map: dict[uuid.UUID, str],
+        applets_version_map: dict[uuid.UUID, str | None],
         respondent_id: uuid.UUID,
         from_date: datetime.date,
+        filter_by_version: bool = False,
+        include_in_progress: bool = False,
     ) -> list[AppletCompletedEntities]:
-        is_completed = or_(
-            AnswerSchema.is_flow_completed,
-            AnswerSchema.flow_history_id.is_(None),
-        )
+        """
+        -Create applet filter:
+        -When filter_by_version is True, we match both applet_id and version
+           to avoid mixing data across versions.
+        -When False, we use only applet_id to keep existing behavior
+           and include all versions for backward compatibility.
+        """
+        extra_filters = []
 
-        applet_version_filter_list: list[BooleanClauseList] = list()
-        for applet_id, version in applets_version_map.items():
-            applet_version_filter_list.append(
-                and_(
-                    AnswerSchema.applet_id == applet_id,
-                    AnswerSchema.version == version,
-                )
+        # When include_in_progress is False, only return completed flows and standalone activities
+        # When True, also return in-progress flow activities
+        if not include_in_progress:
+            is_completed = or_(
+                AnswerSchema.is_flow_completed,
+                AnswerSchema.flow_history_id.is_(None),
             )
-        applet_version_filter: BooleanClauseList = or_(*applet_version_filter_list)
+            extra_filters.append(is_completed)
 
-        query: Query = (
+        if filter_by_version:
+            applet_predicate = or_(
+                *[
+                    and_(AnswerSchema.applet_id == applet_id, AnswerSchema.version == version)
+                    if version
+                    else (AnswerSchema.applet_id == applet_id)
+                    for applet_id, version in applets_version_map.items()
+                ]
+            )
+            extra_filters.append(applet_predicate)
+        else:
+            applet_predicate = AnswerSchema.applet_id.in_(list(applets_version_map.keys()))
+            extra_filters.append(applet_predicate)
+
+        # Shared SELECT, JOIN, WHERE clauses
+        base_query: Query = (
             select(
                 AnswerSchema.id.label("answer_id"),
                 AnswerSchema.applet_id,
                 AnswerSchema.submit_id,
+                AnswerSchema.version,
                 AnswerSchema.activity_history_id,
                 AnswerSchema.flow_history_id,
                 AnswerSchema.target_subject_id,
+                AnswerSchema.is_flow_completed,
                 AnswerItemSchema.scheduled_event_id,
                 AnswerItemSchema.local_end_date,
                 AnswerItemSchema.local_end_time,
+                AnswerItemSchema.start_datetime.label("start_time"),
+                AnswerItemSchema.end_datetime.label("end_time"),
             )
             .join(AnswerItemSchema, AnswerItemSchema.answer_id == AnswerSchema.id)
             .where(
                 AnswerSchema.respondent_id == respondent_id,
                 AnswerItemSchema.local_end_date >= from_date,
-                is_completed,
-            )
-            .where(applet_version_filter)
-            .order_by(
-                AnswerSchema.activity_history_id,
-                AnswerSchema.flow_history_id,
-                AnswerSchema.target_subject_id,
-                AnswerItemSchema.scheduled_event_id,
-                AnswerItemSchema.local_end_date.desc(),
-                AnswerItemSchema.local_end_time.desc(),
-            )
-            .distinct(
-                AnswerSchema.activity_history_id,
-                AnswerSchema.flow_history_id,
-                AnswerSchema.target_subject_id,
-                AnswerItemSchema.scheduled_event_id,
+                *extra_filters,
             )
         )
 
-        db_result = await self._execute(query)
-        data = db_result.mappings().all()
+        # Shared DISTINCT ON columns
+        distinct_on = [
+            AnswerSchema.activity_history_id,
+            AnswerSchema.flow_history_id,
+            AnswerSchema.target_subject_id,
+            AnswerItemSchema.scheduled_event_id,
+        ]
 
-        applet_activities_flows_map: dict[uuid.UUID, dict[str, list]] = dict()
-        for row in data:
-            applet_activities_flows_map.setdefault(row.applet_id, {"activities": [], "flows": []})
-            if row.flow_history_id:
-                applet_activities_flows_map[row.applet_id]["flows"].append(
-                    CompletedEntity(**row, id=row.flow_history_id)
-                )
-            else:
-                applet_activities_flows_map[row.applet_id]["activities"].append(
-                    CompletedEntity(**row, id=row.activity_history_id)
-                )
+        # Shared ORDER BY columns
+        order_by = [
+            AnswerItemSchema.local_end_date.desc(),
+            AnswerItemSchema.local_end_time.desc(),
+        ]
 
+        # Nested dict for collecting activities and flows by (applet_id, version)
+        applet_activities_flows_map: dict[tuple[uuid.UUID, str | None], dict[str, list]] = defaultdict(
+            lambda: {"activities": [], "flows": []}
+        )
+
+        # Query for activities
+        activity_query = (
+            base_query.where(AnswerSchema.flow_history_id.is_(None))
+            .distinct(*distinct_on)
+            .order_by(*distinct_on, *order_by)
+        )
+        activity_result = await self._execute(activity_query)
+        for row in activity_result.mappings():
+            applet_id, version = row.applet_id, row.version if filter_by_version else None
+            applet_activities_flows_map[applet_id, version]["activities"].append(
+                CompletedEntity(**row, id=row.activity_history_id)
+            )
+
+        # Query for flows
+        if include_in_progress:
+            # fetch all submissions for AnswerService._filter_activity_flows
+            distinct_on.append(AnswerSchema.submit_id)
+        flow_query = (
+            base_query.where(AnswerSchema.flow_history_id.is_not(None))
+            .distinct(*distinct_on)
+            .order_by(*distinct_on, *order_by)
+        )
+        flow_result = await self._execute(flow_query)
+        for row in flow_result.mappings():
+            applet_id, version = row.applet_id, row.version if filter_by_version else None
+            applet_activities_flows_map[applet_id, version]["flows"].append(
+                CompletedEntity(**row, id=row.flow_history_id)
+            )
+
+        # Return completed entities
         result_list: list[AppletCompletedEntities] = list()
         for applet_id, version in applets_version_map.items():
+            applet_id, version = applet_id, version if filter_by_version else None
             result_list.append(
                 AppletCompletedEntities(
                     id=applet_id,
                     version=version,
-                    activities=applet_activities_flows_map.get(applet_id, {"activities": [], "flows": []})[
-                        "activities"
-                    ],
-                    activity_flows=applet_activities_flows_map.get(applet_id, {"activities": [], "flows": []})["flows"],
+                    activities=applet_activities_flows_map[applet_id, version]["activities"],
+                    activity_flows=applet_activities_flows_map[applet_id, version]["flows"],
                 )
             )
 
         return result_list
+
+    async def populate_activity_flow_orders(self, *result_list: AppletCompletedEntities) -> None:
+        """
+        Populate activity_flow_order on activity flows for applet(s).
+
+        Uses the count of answers per (flow_history_id, submit_id) to determine
+        how far along each submission is.  This is more reliable than looking up
+        the activity's position in flow_item_histories, because the same activity
+        can appear at multiple positions within a flow — making the
+        (flow_history_id, activity_history_id) key ambiguous.
+
+        - Takes one or more AppletCompletedEntities objects as input
+        - Mutates activity flows in-place by setting their activity_flow_order field
+        """
+        activity_flows = list(chain.from_iterable(result.activity_flows for result in result_list))
+
+        # Collect unique (flow_history_id, submit_id) pairs
+        submit_keys = {(f.flow_history_id, f.submit_id) for f in activity_flows if f.flow_history_id and f.submit_id}
+
+        if not submit_keys:
+            return
+
+        # Count answers per (flow_history_id, submit_id)
+        # Each activity completion in a flow creates exactly one answer row,
+        # so the count equals the 1-indexed position of the last completed activity.
+        conditions = [
+            and_(
+                AnswerSchema.flow_history_id == flow_history_id,
+                AnswerSchema.submit_id == submit_id,
+            )
+            for flow_history_id, submit_id in submit_keys
+        ]
+
+        query = (
+            select(
+                AnswerSchema.flow_history_id,
+                AnswerSchema.submit_id,
+                func.count().label("answer_count"),
+            )
+            .where(or_(*conditions))
+            .group_by(AnswerSchema.flow_history_id, AnswerSchema.submit_id)
+        )
+
+        result = await self._execute(query)
+        counts = {(row.flow_history_id, row.submit_id): row.answer_count for row in result.mappings()}
+
+        # Populate activity_flow_order on the activity flows
+        for f in activity_flows:
+            f.activity_flow_order = counts.get((f.flow_history_id, f.submit_id))
+
+    async def populate_flow_activity_ids(self, *result_list: AppletCompletedEntities) -> None:
+        """Populate flow_activity_ids and flow_name on in-progress activity flows.
+
+        Queries flow_item_histories to get the ordered list of (unversioned) activity IDs
+        for each flow at the version it was submitted, and flow_histories to get the flow name.
+        Only populates for flows where is_flow_completed is False (in-progress).
+        """
+        in_progress_flows = [
+            flow
+            for result in result_list
+            for flow in result.activity_flows
+            if flow.is_flow_completed is False and flow.flow_history_id
+        ]
+
+        if not in_progress_flows:
+            return
+
+        flow_history_ids = {flow.flow_history_id for flow in in_progress_flows}
+
+        # Query flow_item_histories for activity IDs
+        items_query = (
+            select(
+                ActivityFlowItemHistorySchema.activity_flow_id,
+                ActivityFlowItemHistorySchema.activity_id,
+                ActivityFlowItemHistorySchema.order,
+            )
+            .where(ActivityFlowItemHistorySchema.activity_flow_id.in_(flow_history_ids))
+            .order_by(
+                ActivityFlowItemHistorySchema.activity_flow_id,
+                ActivityFlowItemHistorySchema.order,
+            )
+        )
+
+        # Query flow_histories for flow names
+        names_query = select(
+            ActivityFlowHistoriesSchema.id_version,
+            ActivityFlowHistoriesSchema.name,
+        ).where(ActivityFlowHistoriesSchema.id_version.in_(flow_history_ids))
+
+        items_result = await self._execute(items_query)
+        names_result = await self._execute(names_query)
+
+        flow_items_map: dict[str, list[uuid.UUID]] = {}
+        for row in items_result.mappings():
+            fid = row["activity_flow_id"]
+            activity_id = row["activity_id"]
+            if activity_id:
+                activity_uuid = HistoryAware.split_id_version(activity_id)[0]
+                flow_items_map.setdefault(fid, []).append(activity_uuid)
+
+        flow_names_map: dict[str, str] = {}
+        for row in names_result.mappings():
+            flow_names_map[row["id_version"]] = row["name"]
+
+        for flow in in_progress_flows:
+            if flow.flow_history_id:
+                flow.flow_activity_ids = flow_items_map.get(flow.flow_history_id)
+                flow.flow_name = flow_names_map.get(flow.flow_history_id)
 
     async def get_latest_applet_version(self, applet_id: uuid.UUID) -> str | None:
         query: Query = select(AnswerSchema.applet_history_id)
@@ -1182,7 +1365,10 @@ class AnswersEHRCRUD(BaseCRUD[AnswerEHRSchema]):
         Returns:
             AnswerEHRSchema: The upserted entity.
         """
-        values = {**schema.dict(), "created_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)}
+        values = {
+            **schema.model_dump(),
+            "created_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        }
         stmt = insert(AnswerEHRSchema).values(values)
         stmt = stmt.on_conflict_do_update(
             index_elements=[AnswerEHRSchema.submit_id, AnswerEHRSchema.activity_id],
