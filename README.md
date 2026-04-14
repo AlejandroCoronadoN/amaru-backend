@@ -29,6 +29,28 @@ docker compose exec app alembic upgrade head
 user registration, login, access-token protected route, and unauthenticated
 rejection. Exits 0 on success, 1 on failure.
 
+### Seed data
+
+`scripts/seed.sh` creates a timestamped user and calls the upstream
+`POST /data/generate_applet` endpoint with test encryption keys (from
+`src/apps/applets/tests/constants.py`). It outputs `export` lines for
+`SEED_EMAIL`, `SEED_TOKEN`, `SEED_OWNER_ID`, and `SEED_APPLET_ID`.
+
+```bash
+./scripts/seed.sh              # prints export lines to stdout
+eval "$(./scripts/seed.sh)"    # source into current shell
+```
+
+### Integration checks
+
+`scripts/integration.sh` runs `seed.sh` then exercises read endpoints:
+workspaces, applet list, applet detail (activities + flows), and activity
+list. 6 checks total; exits 0 on success, 1 on failure.
+
+```bash
+./scripts/integration.sh
+```
+
 ---
 
 *Below is the upstream README.*
