@@ -31,6 +31,7 @@ import apps.test_data.router as test_data
 import apps.themes.router as themes
 import apps.transfer_ownership.router as transfer_ownership
 import apps.users.router as users
+import apps.public.router as public
 import apps.workspaces.router as workspaces
 import middlewares as middlewares_
 from apps.shared.exception import BaseError
@@ -78,6 +79,7 @@ routers: Iterable[APIRouter] = (
     prolific.router,
     integrations.router,
     oneup_health.router,
+    public.router,
 )
 
 # Declare your middlewares here

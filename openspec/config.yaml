@@ -1,0 +1,47 @@
+schema: spec-driven
+
+# Project context shown to AI agents when creating/applying artifacts.
+context: |
+  Project: Amaru — a refactor built on top of the MindLogger open-source stack.
+
+  Repository layout (relevant dirs):
+    amaru-backend/                      Aligned fork of mindlogger-backend-refactor
+    amaru-frontend/ (to be created)     Yarn-workspaces monorepo containing:
+      apps/landing   new Amaru marketing site
+      apps/web       = mindlogger-web-refactor
+      apps/admin     = mindlogger-admin
+    mindlogger-backend-refactor/        Upstream reference, read-only
+    mindlogger-web-refactor/            Upstream reference, read-only
+    mindlogger-admin/                   Upstream reference, read-only
+
+  Tech stack:
+    Backend   : Python 3.13, FastAPI 0.124, Pydantic v2, SQLAlchemy 1.4 async,
+                Alembic, Postgres, Redis, RabbitMQ, TaskIQ, MinIO.
+                Dependency manager: uv (pyproject.toml + uv.lock).
+    Frontend  : React 18 + TypeScript + Vite, MUI v5 + Emotion,
+                Redux Toolkit, TanStack Query v4 (web), react-hook-form.
+                Package manager: Yarn 1 (classic) workspaces.
+    Tooling   : Docker Compose for local orchestration; ESLint + Prettier +
+                Vitest + Playwright on the frontend; Ruff + MyPy + Pytest on
+                the backend.
+
+  Conventions:
+    - Primary source of truth for the refactor plan: /DOCUMENTATION.md at repo root.
+    - Feature-Sliced Design (FSD) in the web app; modules/ in the admin app.
+    - Keep upstream mindlogger-* directories untouched. Copy from them into
+      amaru-backend or amaru-frontend/apps/*; never modify the upstream folders.
+    - Env vars: backend uses plain env, frontend uses VITE_* (and the admin
+      still uses REACT_APP_* for legacy compatibility).
+    - Ports: backend 8000, landing 4000, web 4001, admin 4002.
+    - Every non-trivial refactor step lives as its own OpenSpec change and is
+      archived on completion.
+
+rules:
+  proposal:
+    - Name the component being touched (backend alignment, monorepo scaffold, web integration, admin integration, landing rebuild, or polish).
+    - Include a Non-goals section so scope stays tight.
+    - Cap proposals around 400 words.
+  tasks:
+    - Each task should fit in a single focused work session.
+    - Group tasks under headings that match the steps in /DOCUMENTATION.md section 4.
+    - Every task must have a clear verification step (command to run, URL to hit, test to pass).
