@@ -11,8 +11,8 @@
 - **Python version**: 3.13 (pinned in `.python-version`).
 - **Env file**: `.env` is based on upstream `.env.default` plus:
   - `RABBITMQ__USE_SSL=False` (required for local Docker dev)
-  - `SERVICE__URLS__FRONTEND__WEB_BASE=http://localhost:3001`
-  - `SERVICE__URLS__FRONTEND__ADMIN_BASE=http://localhost:3002`
+  - `SERVICE__URLS__FRONTEND__WEB_BASE=http://localhost:4001`
+  - `SERVICE__URLS__FRONTEND__ADMIN_BASE=http://localhost:4002`
 
 ### Quick start
 
